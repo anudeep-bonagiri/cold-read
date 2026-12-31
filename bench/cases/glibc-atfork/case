@@ -1,6 +1,6 @@
 title='glibc 2.31: a fork handler that registers another'
 report='https://sourceware.org/bugzilla/show_bug.cgi?id=24595'
-image='gcc:10.2.0-buster'
+image='gcc:10-bullseye'
 memory='512M'
 settle='15'
 ask='bug'
