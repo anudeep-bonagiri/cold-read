@@ -58,3 +58,21 @@ fn x86_64(held: &[u8]) -> Option<Registers> {
     let floating = wire::bytes(held, 5).get(..512).map(<[u8]>::to_vec);
     Some(Registers { first: di, general, call: -1, floating, thread_pointer: fs.0 })
 }
+
+/// Where each processor's page tables were, for the kernel's half of the addresses. arm64: TTBR1_EL1, and what it was
+/// before the kernel took its own tables away from it to run a program (KPTI: arch/arm64/kernel/vmlinux.lds.S has the
+/// two tables two pages apart). x86-64: CR3 of struct kvm_sregs, and the kernel's half of the same pair.
+pub fn tables(state: &[u8], arch: Arch) -> Vec<u64> {
+    const TTBR1_EL1: u64 = 0x6030_0000_0013_c101;
+    wire::all(state, 4)
+        .filter_map(|held| match arch {
+            Arch::Arm64 => wire::all(held, 12).find(|r| wire::number(r, 1) == TTBR1_EL1).map(|r| wire::bytes(r, 2)),
+            Arch::X86_64 => wire::bytes(held, 4).get(240..248),
+        })
+        .filter_map(|raw| Some(u64::from_le_bytes(raw.try_into().ok()?)))
+        .flat_map(|at| match arch {
+            Arch::Arm64 => [at & 0xffff_ffff_f000, (at & 0xffff_ffff_f000) + 0x2000],
+            Arch::X86_64 => [at & 0xf_ffff_ffff_f000, at & 0xf_ffff_ffff_e000],
+        })
+        .collect()
+}

@@ -1,6 +1,7 @@
 mod btf;
 mod check;
 mod core;
+mod diff;
 mod kernel;
 mod log;
 mod memory;
@@ -10,14 +11,16 @@ mod processor;
 mod stack;
 mod wire;
 
-use std::path::PathBuf;
+use std::io::{BufWriter, Write};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 
 use btf::Btf;
 use kernel::{Arch, Kernel};
-use memory::Memory;
+use memory::{Memory, PAGE, create};
 
 const TYPES: &[(&str, Arch, &[u8])] = &[
     ("6.18.66", Arch::Arm64, include_bytes!("../profiles/6.18.66-arm64.btf")),
@@ -50,6 +53,9 @@ struct Of {
     /// BTF of the guest's kernel, for one that carries none and is not virtax's own
     #[arg(long, global = true)]
     types: Option<PathBuf>,
+    /// Whether to keep account of the pages that are read, for a small copy
+    #[arg(skip)]
+    note: bool,
 }
 
 #[derive(Subcommand)]
@@ -74,6 +80,19 @@ enum Command {
         /// And where it is in the kernel
         #[arg(long)]
         stack: bool,
+    },
+    /// Who wrote what between two points: of one machine, or of two forks of one point
+    Diff {
+        /// The first point, or a copy in a file
+        before: String,
+        /// The second
+        after: String,
+        /// What changed in the memory of this process, by its own addresses
+        #[arg(long)]
+        pid: Option<u32>,
+        /// How many lines, the largest first
+        #[arg(long, default_value_t = 24)]
+        lines: usize,
     },
     /// Signs that the machine is not what it says it is
     Check,
@@ -103,42 +122,122 @@ enum Command {
     },
 }
 
-fn open(of: &Of) -> Result<Kernel> {
-    let state;
-    let memory = match (&of.file, &of.point, &of.machine) {
-        (Some(file), ..) => {
-            let (memory, held) = Memory::of_file(file)?;
-            state = held;
-            memory
-        }
-        (_, Some(point), _) => {
-            let record = point::Record::open()?;
-            let point = record.point(point)?;
-            state = point.state;
-            Memory::of_layers(&point.layers, point.size, of.pool, |name| record.layer(name))?
-        }
-        (.., Some(machine)) => {
-            let record = point::Record::open()?;
-            let newest = record.points()?.into_iter().filter(|p| p.machine == *machine).max_by_key(|p| p.made).with_context(|| format!("machine {machine} has no point: capture one with vx machine capture {machine}"))?;
-            let point = record.point(&newest.id)?;
-            state = point.state;
-            Memory::of_layers(&point.layers, point.size, of.pool, |name| record.layer(name))?
-        }
-        _ => anyhow::bail!("say what to read: --point ID, --machine ID or --file PATH"),
-    };
-    let mut kernel = Kernel::find(memory, |release, arch| match &of.types {
+/// What reading a point may cost the worker. The memory that is read belongs to whoever runs the machine, and may be
+/// made to be read wrong. So this stops before it takes what the worker's machines need, and is the first to go when
+/// the worker has none left: virtax runs its machines at 500.
+fn be_small(already: u64) {
+    let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
+    let most = already + (4 << 30);
+    let limit = libc::rlimit { rlim_cur: most as _, rlim_max: most as _ };
+    // SAFETY: setrlimit reads the struct it is given, which lives through the call.
+    unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) };
+}
+
+fn found(memory: Memory, state: Option<Vec<u8>>, of: &Of) -> Result<Kernel> {
+    *memory.noted.borrow_mut() = of.note.then(Default::default);
+    Kernel::find(memory, state, |release, arch| match &of.types {
         Some(path) => Btf::parse(&std::fs::read(path)?),
         None => {
             let known = TYPES.iter().find(|(known, of, _)| *of == arch && release == *known);
             Btf::parse(known.with_context(|| format!("no type layouts for kernel {release}: give them with --types FILE"))?.2)
         }
-    })?;
-    kernel.state = state;
-    Ok(kernel)
+    })
+}
+
+fn of_file(file: &Path, of: &Of) -> Result<Kernel> {
+    let (memory, state) = Memory::of_file(file)?;
+    be_small(memory.size());
+    found(memory, state, of)
+}
+
+fn of_point(record: &point::Record, id: &str, of: &Of) -> Result<Kernel> {
+    let point = record.point(id)?;
+    let memory = Memory::of_layers(&point.layers, point.size, of.pool, |name| record.layer(name))?;
+    found(memory, point.state, of).with_context(|| format!("point {id}"))
+}
+
+fn open(of: &Of) -> Result<Kernel> {
+    match (&of.file, &of.point, &of.machine) {
+        (Some(file), ..) => of_file(file, of),
+        (_, Some(point), _) => of_point(&point::Record::open()?, point, of),
+        (.., Some(machine)) => {
+            let record = point::Record::open()?;
+            let newest = record.points()?.into_iter().filter(|p| p.machine == *machine).max_by_key(|p| p.made);
+            let newest = newest.with_context(|| format!("machine {machine} has no point: capture one with vx machine capture {machine}"))?;
+            of_point(&record, &newest.id, of)
+        }
+        _ => anyhow::bail!("say what to read: --point ID, --machine ID or --file PATH"),
+    }
+}
+
+/// Two points, or two files, and how many seconds are between them where that is known.
+fn open_two(of: &Of, before: &str, after: &str) -> Result<(Kernel, Kernel, Option<f64>)> {
+    if Path::new(before).is_file() && Path::new(after).is_file() {
+        return Ok((of_file(before.as_ref(), of)?, of_file(after.as_ref(), of)?, None));
+    }
+    let record = point::Record::open()?;
+    let points = record.points()?;
+    let made = |id: &str| points.iter().find(|p| p.id == id).map(|p| p.made.0 as f64 + p.made.1 as f64 / 1e9);
+    let apart = made(before).zip(made(after)).map(|(a, b)| b - a);
+    Ok((of_point(&record, before, of)?, of_point(&record, after, of)?, apart))
+}
+
+fn show_diff(before: &Kernel, after: &Kernel, apart: Option<f64>, lines: usize) -> Result<()> {
+    let diff = diff::between(before, after)?;
+    let (pages, changed) = diff.shares.iter().fold((0, 0), |(p, c), share| (p + share.pages, c + share.changed));
+    let apart = apart.map_or(String::new(), |s| format!("{s:.1} s apart: "));
+    println!("{apart}{} KiB written, {} KiB of it not as it was", pages * PAGE >> 10, changed * PAGE >> 10);
+    for (what, tasks) in [("started", &diff.started), ("ended", &diff.ended)] {
+        for task in tasks {
+            println!("{what:<8} {} ({})", task.name, task.pid);
+        }
+    }
+    println!("{:>12} {:>12}  {:<24} WHAT", "KiB WRITTEN", "CHANGED", "WHO");
+    for share in diff.shares.iter().take(lines) {
+        println!("{:>12} {:>12}  {:<24} {}", share.pages * PAGE >> 10, share.changed * PAGE >> 10, share.who, share.what);
+    }
+    if let Some(rest) = diff.shares.get(lines..).filter(|rest| !rest.is_empty()) {
+        println!("{:>12} {:>12}  and {} more", rest.iter().map(|s| s.pages * PAGE >> 10).sum::<u64>(), rest.iter().map(|s| s.changed * PAGE >> 10).sum::<u64>(), rest.len());
+    }
+    Ok(())
+}
+
+fn show_changes(before: &Kernel, after: &Kernel, pid: u32, lines: usize) -> Result<()> {
+    let process = after.processes()?.into_iter().find(|t| t.pid == pid).with_context(|| format!("no process {pid} in the second point"))?;
+    for part in diff::inside(before, after, &process)? {
+        let bytes: usize = part.changes.iter().map(|c| c.is.len()).sum();
+        println!("{:012x}-{:012x} {}: {bytes} bytes in {} places changed, {} KiB new", part.area.start, part.area.end, part.what, part.changes.len(), part.new * PAGE >> 10);
+        for change in part.changes.iter().take(lines) {
+            println!("  {:012x}  {}  ->  {}", change.at, diff::shown(&change.was, 48), diff::shown(&change.is, 48));
+        }
+        if part.changes.len() > lines {
+            println!("  and {} more places", part.changes.len() - lines);
+        }
+    }
+    Ok(())
+}
+
+/// Reads all that the commands read of a point, for a small copy to have it.
+fn touch(kernel: &Kernel) -> Result<()> {
+    kernel.log()?;
+    kernel.check()?;
+    for process in kernel.processes()? {
+        let _ = (kernel.command(&process), kernel.files(&process), kernel.threads(&process), kernel.why(&process));
+        let areas = kernel.areas(&process)?;
+        if process.mm != 0 && process.parent != 0 && process.uid == 0 && areas.iter().map(|a| a.end - a.start).sum::<u64>() < 256 << 20 {
+            let _ = kernel.write_core(&process, &mut std::io::empty());
+            let _ = kernel.program(&process).and_then(|(file, _)| kernel.contents(file, |_, _| Ok(())));
+        }
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    // when what reads the answer has read enough, stop as any other tool does
+    // SAFETY: SIG_DFL is an action any signal can have, and no other thread runs yet.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    let mut cli = Cli::parse();
+    cli.of.note = matches!(cli.command, Command::Copy { small: true, .. });
     let started = std::time::Instant::now();
     if let Command::Points = cli.command {
         for point in point::Record::open()?.points()? {
@@ -146,10 +245,20 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    if cli.of.file.is_none() {
+        be_small(0);
+    }
+    if let Command::Diff { before, after, pid, lines } = &cli.command {
+        let (before, after, apart) = open_two(&cli.of, before, after)?;
+        return match pid {
+            Some(pid) => show_changes(&before, &after, *pid, *lines),
+            None => show_diff(&before, &after, apart, *lines),
+        };
+    }
     let kernel = open(&cli.of)?;
     let one = |pid: u32| -> Result<process::Task> { kernel.processes()?.into_iter().find(|t| t.pid == pid).with_context(|| format!("no process {pid}")) };
     match cli.command {
-        Command::Points => unreachable!(),
+        Command::Points | Command::Diff { .. } => unreachable!(),
         Command::Kernel => {
             println!("Linux {} on {:?}, {} symbols, {} levels of page tables", kernel.release, kernel.arch, kernel.symbols(), kernel.levels);
             println!("read {} KiB of {} MiB in {:?}", kernel.memory.read_from_layers.get() >> 10, kernel.memory.size() >> 20, started.elapsed());
@@ -157,7 +266,7 @@ fn main() -> Result<()> {
         Command::Ps { threads } => {
             println!("{:>6} {:>6} {:>6} {:>5} S {:<16} COMMAND", "PID", "INSIDE", "PARENT", "UID", "NAME");
             for task in kernel.processes()? {
-                let command = kernel.command(&task).unwrap_or_default().join(" ").replace('\n', "\\n");
+                let command = kernel.command(&task).unwrap_or_default().join(" ");
                 let command = if command.is_empty() { format!("[{}]", task.name) } else { command.chars().take(100).collect() };
                 println!("{:>6} {:>6} {:>6} {:>5} {} {:<16} {}", task.pid, task.inside, task.parent, task.uid, task.state, task.name, command);
                 if threads {
@@ -212,40 +321,40 @@ fn main() -> Result<()> {
         }
         Command::Dmesg => {
             for (at, line) in kernel.log()? {
-                println!("[{:>5}.{:06}] {line}", at / 1_000_000_000, at / 1000 % 1_000_000);
+                // a line of the guest's own that holds more than one cannot pass for others of the kernel's
+                println!("[{:>5}.{:06}] {}", at / 1_000_000_000, at / 1000 % 1_000_000, line.replace('\n', "\n               "));
             }
         }
         Command::Recover { pid, output } => {
             let (file, path) = kernel.program(&one(pid)?)?;
-            let (bytes, missing) = kernel.contents(file)?;
-            std::fs::write(&output, &bytes)?;
-            println!("{path}: {} bytes to {}, {missing} of them not in memory and written as zeros", bytes.len(), output.display());
+            let out = create(&output)?;
+            let (size, missing) = kernel.contents(file, |at, page| Ok(out.write_all_at(page, at)?))?;
+            out.set_len(size)?;
+            println!("{path}: {size} bytes to {}, {missing} of them not in memory and written as zeros", output.display());
         }
         Command::Copy { output, small } => {
             if small {
-                kernel.log()?;
-                kernel.check()?;
-                for process in kernel.processes()? {
-                    let _ = (kernel.command(&process), kernel.files(&process), kernel.areas(&process), kernel.threads(&process), kernel.why(&process));
-                    if process.mm != 0 && process.parent != 0 && process.uid == 0 && kernel.areas(&process)?.iter().map(|a| a.end - a.start).sum::<u64>() < 256 << 20 {
-                        let _ = kernel.write_core(&process, std::path::Path::new("/dev/null"));
-                        let _ = kernel.program(&process).and_then(|(file, _)| kernel.contents(file));
-                    }
-                }
+                touch(&kernel)?;
             }
-            let bytes = kernel.memory.copy(&output, kernel.state.as_deref(), small)?;
+            let bytes = kernel.memory.copy(&output, kernel.state.as_deref())?;
             println!("{}: {} KiB of memory in {} KiB", output.display(), bytes >> 10, std::fs::metadata(&output)?.len() >> 10);
         }
         Command::Calls { pid } => {
-            for thread in kernel.threads(&one(pid)?)? {
+            let process = one(pid)?;
+            anyhow::ensure!(process.mm != 0, "{} ({pid}) is a thread of the kernel: it makes no calls into it", process.name);
+            for thread in kernel.threads(&process)? {
                 let registers = kernel.registers(&thread)?;
                 println!("{:>6} {:>4} {}", thread.pid, registers.call, thread.name);
             }
         }
         Command::Core { pid, output } => {
             let process = one(pid)?;
-            let to = output.unwrap_or_else(|| format!("{}.{pid}.core", process.name.replace('/', "_")).into());
-            let written = kernel.write_core(&process, &to)?;
+            let safe = |c: char| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' };
+            let to = output.unwrap_or_else(|| format!("{}.{pid}.core", process.name.chars().map(safe).collect::<String>()).into());
+            let mut out = BufWriter::with_capacity(1 << 20, create(&to)?);
+            let written = kernel.write_core(&process, &mut out)?;
+            out.flush()?;
+            out.get_ref().set_len(written.length)?;
             println!("{}: {} threads, {} MiB of memory in {:?}; {} MiB is in no page of the machine and is left out", to.display(), written.threads, written.bytes >> 20, started.elapsed(), written.missing >> 20);
         }
     }

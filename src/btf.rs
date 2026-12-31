@@ -89,10 +89,14 @@ impl Btf {
     }
 
     fn size_of(&self, id: u32) -> u64 {
+        self.size_within(id, 16)
+    }
+
+    fn size_within(&self, id: u32, deep: u32) -> u64 {
         match self.real(id).1 {
             Type::Sized(size) | Type::Struct { size, .. } => u64::from(*size),
             Type::Pointer => 8,
-            Type::Array { of, count } => self.size_of(*of) * u64::from(*count),
+            Type::Array { of, count } if deep > 0 => self.size_within(*of, deep - 1).saturating_mul(u64::from(*count)),
             _ => 0,
         }
     }
@@ -101,21 +105,21 @@ impl Btf {
         Ok(self.size_of(*self.named.get(of).with_context(|| format!("no struct {of} in the kernel's types"))?))
     }
 
-    fn find(&self, within: u32, name: &str) -> Option<(u32, u32)> {
+    fn find(&self, within: u32, name: &str, deep: u32) -> Option<(u32, u32)> {
         let Type::Struct { members, .. } = self.real(within).1 else { return None };
         members.iter().find(|m| m.name == name).map(|m| (m.bits, m.kind)).or_else(|| {
-            let mut unnamed = members.iter().filter(|m| m.name.is_empty());
-            unnamed.find_map(|m| self.find(m.kind, name).map(|(bits, kind)| (m.bits + bits, kind)))
+            let mut unnamed = members.iter().filter(|m| deep > 0 && m.name.is_empty());
+            unnamed.find_map(|m| self.find(m.kind, name, deep - 1).map(|(bits, kind)| (m.bits.wrapping_add(bits), kind)))
         })
     }
 
     /// Where `path` (such as `f_path.dentry`) is in `struct of`, in bytes, and its size.
     pub fn field(&self, of: &str, path: &str) -> Result<(u64, u64)> {
         let mut within = *self.named.get(of).with_context(|| format!("no struct {of} in the kernel's types"))?;
-        let mut bits = 0;
+        let mut bits = 0u32;
         for name in path.split('.') {
-            let (more, kind) = self.find(within, name).with_context(|| format!("struct {of} has no field {path} in this kernel"))?;
-            bits += more;
+            let (more, kind) = self.find(within, name, 16).with_context(|| format!("struct {of} has no field {path} in this kernel"))?;
+            bits = bits.wrapping_add(more);
             within = kind;
         }
         ensure!(bits % 8 == 0, "{of}.{path} is a bit field");

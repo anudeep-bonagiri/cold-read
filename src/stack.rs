@@ -16,7 +16,7 @@ impl Kernel {
             Arch::Arm64 => {
                 // every function of an arm64 kernel keeps a frame record: the caller's, and where it returns to
                 let context = |name: &str| self.get(thread.at, "task_struct", &format!("thread.cpu_context.{name}"));
-                let mask = self.info.lines().find_map(|l| l.strip_prefix("NUMBER(KERNELPACMASK)=0x")).and_then(|v| u64::from_str_radix(v, 16).ok()).unwrap_or(0);
+                let mask = self.kernel_signature();
                 let (mut frame, mut out) = (context("fp")?, vec![context("pc")?]);
                 while within(frame) && out.len() < 64 {
                     let to = self.u64(frame + 8)?;
@@ -36,12 +36,17 @@ impl Kernel {
         }
     }
 
+    /// The bits of a kernel address an arm64 processor puts its signature in, where it signs them.
+    pub fn kernel_signature(&self) -> u64 {
+        self.info.lines().find_map(|l| l.strip_prefix("NUMBER(KERNELPACMASK)=0x")).and_then(|v| u64::from_str_radix(v, 16).ok()).unwrap_or(0)
+    }
+
     /// An x86-64 kernel keeps no frame pointers. It carries a table, made when it was built, of where the caller's
     /// frame is from every address of its code (ORC, arch/x86/kernel/unwind_orc.c): this follows it as the kernel does.
     fn by_orc(&self, mut sp: u64, within: impl Fn(u64) -> bool) -> Result<Vec<u64>> {
         let (first, last) = (self.symbol("__start_orc_unwind_ip")?, self.symbol("__stop_orc_unwind_ip")?);
         let rows = self.symbol("__start_orc_unwind")?;
-        let count = (last - first) / 4;
+        let count = last.saturating_sub(first) / 4;
         let address = |i: u64| -> Result<u64> {
             let at = first + i * 4;
             Ok(at.wrapping_add(self.u32(at)? as i32 as i64 as u64))
@@ -103,18 +108,18 @@ impl Kernel {
             .map(|thread| {
                 let on = self.on_processor(thread)?;
                 let stack = if on.is_some() { Vec::new() } else { self.kernel_stack(thread)? };
-                let registers = self.registers(thread).ok();
+                // a thread of the kernel has made no call: what is where a program's registers would be is not one's
+                let registers = if process.mm == 0 { None } else { self.registers(thread).ok() };
                 let call = registers.as_ref().filter(|r| r.call >= 0 && on.is_none()).and_then(|r| self.call_name(r.call));
                 let mut waits = None;
                 if let (Some("futex"), Some(registers), Some(tables)) = (call.as_deref(), &registers, tables) {
-                    let word = match self.arch {
-                        Arch::Arm64 => registers.first,
-                        Arch::X86_64 => registers.general[14],
+                    let (word, how) = match self.arch {
+                        Arch::Arm64 => (registers.first, registers.general[1]),
+                        Arch::X86_64 => (registers.general[14], registers.general[13]),
                     };
-                    // glibc's mutex: { int lock; unsigned count; int owner; }, and the futex is `lock`
-                    let mut lock = [0; 12];
-                    let owner = self.read_in(tables, word, &mut lock).ok().map(|()| u32::from_le_bytes([lock[8], lock[9], lock[10], lock[11]]));
-                    let owner = owner.and_then(|o| threads.iter().find(|t| o != 0 && t.inside == o && t.pid != thread.pid)).map(|t| t.pid);
+                    let mut lock = [0; 20];
+                    let owner = self.read_in(tables, word, &mut lock).ok().and_then(|()| owner_of(&lock, how));
+                    let owner = owner.and_then(|o| threads.iter().find(|t| t.inside == o && t.pid != thread.pid)).map(|t| t.pid);
                     waits = Some((word, owner));
                 }
                 Ok(Waiting { thread: thread.clone(), processor: on, call, stack, lock: waits })
@@ -138,6 +143,21 @@ impl Kernel {
         let count = self.u32(self.symbol("nr_cpu_ids")?).context("the number of processors")?.min(4096);
         (0..u64::from(count)).map(|cpu| Ok(self.u64(self.u64(offsets + cpu * 8)?.wrapping_add(own)).unwrap_or(0))).collect()
     }
+}
+
+/// Who holds the lock that a thread sleeps on, where what it sleeps on is a mutex of glibc's (struct
+/// __pthread_mutex_s: lock, count, owner, users, kind). A word that is something else has other numbers around it, so
+/// all of them have to be what they are in a mutex that is held and waited for.
+fn owner_of(mutex: &[u8; 20], how: u64) -> Option<u32> {
+    const WAIT: u64 = 0;
+    const WAIT_BITSET: u64 = 9;
+    let word = |i: usize| u32::from_le_bytes([mutex[i], mutex[i + 1], mutex[i + 2], mutex[i + 3]]);
+    let (lock, count, owner, users, kind) = (word(0), word(4), word(8), word(12), word(16));
+    // normal, recursive, error-checking or adaptive, and whether it may be elided or is shared
+    let kinds = kind & !(0x100 | 0x200 | 0x80);
+    let counted = if kinds == 1 { count >= 1 } else { count == 0 };
+    let waits = [WAIT, WAIT_BITSET].contains(&(how & 0x7f));
+    (waits && lock == 2 && owner != 0 && (1..1 << 16).contains(&users) && kinds <= 3 && counted).then_some(owner)
 }
 
 pub struct Waiting {
@@ -165,4 +185,23 @@ pub fn ring(waiting: &[Waiting]) -> Option<Vec<&Waiting>> {
         }
         None
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::owner_of;
+
+    fn words(all: [u32; 5]) -> [u8; 20] {
+        all.map(u32::to_le_bytes).concat().try_into().expect("20 bytes")
+    }
+
+    #[test]
+    fn only_a_mutex_has_an_owner() {
+        assert_eq!(owner_of(&words([2, 0, 74, 1, 0]), 128), Some(74));
+        assert_eq!(owner_of(&words([2, 3, 74, 1, 1]), 128), Some(74), "held three times over by one thread");
+        assert_eq!(owner_of(&words([0, 0, 74, 1, 0]), 128), None, "a word that is not a lock somebody waits for");
+        assert_eq!(owner_of(&words([2, 9, 74, 1, 0]), 128), None, "a counter where a mutex has none");
+        assert_eq!(owner_of(&words([2, 0, 74, 1, 0x7000]), 128), None, "no kind of mutex");
+        assert_eq!(owner_of(&words([2, 0, 74, 1, 0]), 128 | 1), None, "a call that wakes and does not wait");
+    }
 }

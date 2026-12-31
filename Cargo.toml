@@ -11,6 +11,7 @@ clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 flate2 = "1"
 fjall = "=3.1.13"
+crc32c = "0.6"
 
 [profile.release]
 debug = 1

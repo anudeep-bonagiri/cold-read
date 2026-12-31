@@ -34,6 +34,7 @@
 #endif
 #include "../fs/mount.h"
 #include "futex/futex.h"
+#include "../mm/slab.h"
 
 struct cold_read_types {
 	struct task_struct *task; struct signal_struct *signal; struct sighand_struct *sighand; struct mm_struct *mm;
@@ -43,6 +44,7 @@ struct cold_read_types {
 	struct nsproxy *nsproxy; struct pid *pid; struct upid *upid; struct pid_namespace *pidns; struct uts_namespace *uts; struct cred *cred;
 	struct page *page; struct folio *folio; struct socket *socket; struct socket_alloc *socket_alloc; struct sock *sock; struct inet_sock *inet;
 	struct ipv6_pinfo *inet6; struct unix_sock *unix_sock; struct unix_address *unix_address; struct pipe_inode_info *pipe; struct pt_regs *regs; struct thread_struct *thread;
+	struct slab *slab; struct kmem_cache *cache;
 	struct thread_info *info; struct module *module; struct futex_q *futex_q; struct futex_hash_bucket *futex_bucket; struct list_head *list;
 #ifdef CONFIG_X86
 	struct fpu *fpu; struct fpstate *fpstate; struct fxregs_state *fxregs; struct pcpu_hot *hot;

@@ -3,14 +3,15 @@
 //!
 //! The record is read from a copy of the worker's own files, taken for the moment: the worker goes on writing its own.
 
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use fjall::{Database, KeyspaceCreateOptions};
 
-use crate::memory::{PAGE, Stream};
+use crate::memory::{PAGE, Stream, part_of};
 use crate::wire;
 
 const RECORD: &str = "/var/lib/virtax/worker/state.rows";
@@ -36,10 +37,13 @@ impl Drop for Copy {
     }
 }
 
+/// Not in /tmp, which on many systems is memory.
+const COPIES: &str = "/var/tmp";
+
 fn copied(from: &Path, to: &Path) -> std::io::Result<()> {
-    fs::create_dir(to)?;
+    fs::DirBuilder::new().mode(0o700).create(to)?;
     for entry in fs::read_dir(from)? {
-        let (entry, to) = (entry?, to);
+        let entry = entry?;
         let (path, to) = (entry.path(), to.join(entry.file_name()));
         match entry.file_type() {
             Ok(kind) if kind.is_dir() => copied(&path, &to)?,
@@ -53,6 +57,31 @@ fn copied(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The names of all files under a directory.
+fn names(of: &Path, all: &mut BTreeSet<PathBuf>) -> std::io::Result<()> {
+    for entry in fs::read_dir(of)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            names(&entry.path(), all)?;
+        }
+        all.insert(entry.path());
+    }
+    Ok(())
+}
+
+/// Copies that were left by a cold-read that was stopped: root's own, and of a process that is no more.
+fn clear_old() {
+    for entry in fs::read_dir(COPIES).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name.strip_prefix("cold-read-").and_then(|rest| rest.split('-').next()?.parse::<u32>().ok()) else { continue };
+        let own = fs::symlink_metadata(entry.path()).is_ok_and(|about| about.is_dir() && about.uid() == 0);
+        // SAFETY: geteuid has no arguments and cannot fail.
+        if own && unsafe { libc::geteuid() } == 0 && !Path::new(&format!("/proc/{pid}")).exists() {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 pub struct Record {
     database: Database,
     _copy: Copy,
@@ -60,18 +89,28 @@ pub struct Record {
 
 impl Record {
     pub fn open() -> Result<Self> {
+        clear_old();
+        let listed = || {
+            let mut all = BTreeSet::new();
+            names(Path::new(RECORD), &mut all).with_context(|| format!("cannot read {RECORD}: run this as root on a virtax worker")).map(|()| all)
+        };
         let mut last = None;
-        // the worker may write while its files are copied: a copy that does not open is taken again
-        for attempt in 0..5 {
-            let to = std::env::temp_dir().join(format!("cold-read-{}-{attempt}", std::process::id()));
+        // the worker may write while its files are copied: a copy during which files came or went, or one that does
+        // not open, is taken again
+        for attempt in 0..8 {
+            let to = Path::new(COPIES).join(format!("cold-read-{}-{attempt}", std::process::id()));
+            let before = listed()?;
             let copy = Copy(to.clone());
-            copied(Path::new(RECORD), &to).with_context(|| format!("cannot read {RECORD}: run this as root on a virtax worker"))?;
+            copied(Path::new(RECORD), &to).with_context(|| format!("cannot copy {RECORD}"))?;
+            if listed()? != before {
+                continue;
+            }
             match Database::builder(&to).open() {
                 Ok(database) => return Ok(Self { database, _copy: copy }),
                 Err(error) => last = Some(error),
             }
         }
-        bail!("the worker's record cannot be read: {last:?}")
+        bail!("the worker's record cannot be read, it changes all the time: {last:?}")
     }
 
     fn rows(&self, kind: &str) -> Result<Vec<Vec<u8>>> {
@@ -84,15 +123,15 @@ impl Record {
     pub fn points(&self) -> Result<Vec<Point>> {
         // cluster.proto: TakenHere { point = 1, of = 2: Taken { memory = 2: MemoryRegion { size = 2, layers = 3 } }, machine = 3 }
         // and model.proto: Point { id = 1, of = 2, made = 9 }
-        let shown = self.rows("points")?;
-        let shown = |id: &str| shown.iter().find(|row| wire::text(row, 1) == id);
+        let shown: HashMap<String, Vec<u8>> = self.rows("points")?.into_iter().map(|row| (wire::text(&row, 1), row)).collect();
         Ok(self
             .rows("taken")?
             .iter()
-            .map(|row| Point {
+            .map(|row| (row, shown.get(&wire::text(row, 1)).map_or(&[][..], Vec::as_slice)))
+            .map(|(row, point)| Point {
                 id: wire::text(row, 1),
-                machine: shown(&wire::text(row, 1)).map(|point| wire::text(point, 2)).unwrap_or_default(),
-                made: shown(&wire::text(row, 1)).map(|point| wire::bytes(point, 9)).map_or((0, 0), |made| (wire::number(made, 1), wire::number(made, 2))),
+                machine: wire::text(point, 2),
+                made: (wire::number(wire::bytes(point, 9), 1), wire::number(wire::bytes(point, 9), 2)),
                 layers: wire::all(wire::bytes(row, 2), 2).flat_map(|region| wire::all(region, 3)).map(|name| String::from_utf8_lossy(name).into_owned()).collect(),
                 size: wire::all(wire::bytes(row, 2), 2).map(|region| wire::number(region, 2)).sum(),
                 state: None,
@@ -103,7 +142,7 @@ impl Record {
     pub fn point(&self, id: &str) -> Result<Point> {
         let mut point = self.points()?.into_iter().find(|p| p.id == id).with_context(|| format!("the cluster has no point {id}"))?;
         point.state = self.state(id).unwrap_or_else(|error| {
-            eprintln!("cold-read: {error:#}: a thread that was on a processor at the capture is shown as it last entered the kernel");
+            eprintln!("cold-read: {error:#}: without the state of its processors, a thread that was running is shown as it last entered the kernel, and memory the machine was given while it ran is not told from the rest");
             None
         });
         Ok(point)
@@ -115,6 +154,8 @@ impl Record {
     fn stream(&self, kind: u32, name: &str) -> Result<Stream> {
         let is = |layer: &[u8]| wire::text(layer, kind) == name;
         let (mut pool, mut segments) = (None, Vec::new());
+        // the kinds of worker/storage/src/engine/format.rs: Memory and State
+        let written = if kind == 2 { 3 } else { 4 };
         let rows = self.rows("segments")?;
         // a row is a run of segments that lie side by side: the form it is written in, how many they are in eight
         // bytes with the larger end first, and the record of the first (cluster/src/state/keeper/places.rs)
@@ -126,16 +167,14 @@ impl Record {
                 let path = pools()?.remove(&on).with_context(|| format!("it is in the pool {on}, which is not a file or a disk of this worker"))?;
                 pool = Some(fs::File::open(&path).with_context(|| format!("cannot open the pool {path}"))?);
             }
-            let mut header = [0; 16];
-            pool.as_ref().context("no pool")?.read_exact_at(&mut header, at)?;
-            // a place that is held and not yet written has no header
-            if &header[..4] == b"VXSG" {
-                segments.push((u32::from_le_bytes(header[8..12].try_into()?), at));
-            }
+            let mut head = [0; PAGE as usize];
+            pool.as_ref().context("no pool")?.read_exact_at(&mut head, at)?;
+            // a place that is held and not yet written has no head, and one that was given away since has another's
+            segments.extend(part_of(&head, written, name, at).map(|part| (part, at)));
         }
         segments.sort_unstable();
         ensure!(segments.iter().enumerate().all(|(i, (ordinal, _))| *ordinal as usize == i), "the pool does not hold all of {name}");
-        Ok(Stream { pool: pool.with_context(|| format!("the pool holds nothing of {name}"))?, segments: segments.into_iter().map(|(_, at)| at).collect() })
+        Ok(Stream { pool: pool.with_context(|| format!("the pool holds nothing of {name}"))?, segments: segments.into_iter().map(|(_, at)| at).collect(), name: name.to_owned() })
     }
 
     pub fn layer(&self, name: &str) -> Result<Stream> {
@@ -143,15 +182,7 @@ impl Record {
     }
 
     fn state(&self, id: &str) -> Result<Option<Vec<u8>>> {
-        let stream = self.stream(3, id)?;
-        let mut header = [0; 24];
-        stream.read(0, &mut header)?;
-        ensure!(&header[..4] == b"VXSV", "the pool has something else in place of the state of {id}");
-        let length = u64::from_le_bytes(header[16..24].try_into()?);
-        ensure!(length <= 1 << 30, "a state of {length} bytes cannot be right");
-        let mut state = vec![0; length as usize];
-        stream.read(PAGE, &mut state)?;
-        Ok(Some(state))
+        Ok(Some(self.stream(3, id)?.state()?))
     }
 }
 

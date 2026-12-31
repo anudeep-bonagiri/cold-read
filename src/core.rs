@@ -1,9 +1,7 @@
 //! Writes a core file of a process of the frozen machine, in the form the kernel itself writes when a program
 //! crashes, so that gdb, lldb, pystack and the rest read it as they read any other.
 
-use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::io::{Seek, SeekFrom, Write};
 
 use anyhow::{Context, Result, ensure};
 
@@ -28,6 +26,8 @@ pub struct Written {
     pub bytes: u64,
     /// Bytes of areas whose pages are nowhere in the machine's memory: never read from their file, or swapped out.
     pub missing: u64,
+    /// How long the file is: what comes last of it may be zeros that were only passed over.
+    pub length: u64,
 }
 
 const STACK: u64 = 16384;
@@ -45,10 +45,19 @@ impl Kernel {
         let mut at = stack + STACK - size;
         let mut raw = vec![0; size as usize];
         self.read(at, &mut raw).context("the thread's kernel stack is not mapped")?;
-        // an x86-64 kernel built for FRED leaves 16 bytes above them; a program's code segment tells the two apart
-        if self.arch == Arch::X86_64 && raw[136..144] != 0x33u64.to_le_bytes() {
-            at -= 16;
-            self.read(at, &mut raw)?;
+        if self.arch == Arch::X86_64 {
+            // an x86-64 kernel built for FRED leaves 16 bytes above them; a program's code segment tells the two apart
+            const PROGRAM: [u8; 2] = [0x33, 0];
+            const OF_32_BITS: [u8; 2] = [0x23, 0];
+            if ![PROGRAM, OF_32_BITS].contains(&[raw[136], raw[137]]) {
+                at -= 16;
+                self.read(at, &mut raw)?;
+            }
+            ensure!(raw[136..138] != OF_32_BITS, "a 32-bit program, whose registers this does not read");
+            ensure!(raw[136..138] == PROGRAM, "no registers of a program are on the thread's kernel stack");
+        } else {
+            const TIF_32BIT: u64 = 22;
+            ensure!(self.get(thread.at, "task_struct", "thread_info.flags")? >> TIF_32BIT & 1 == 0, "a 32-bit program, whose registers this does not read");
         }
         let words: Vec<u64> = raw.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default())).collect();
         match self.arch {
@@ -90,7 +99,7 @@ impl Kernel {
         Ok(raw)
     }
 
-    pub fn write_core(&self, process: &Task, to: &Path) -> Result<Written> {
+    pub fn write_core(&self, process: &Task, out: &mut (impl Write + Seek)) -> Result<Written> {
         ensure!(process.mm != 0, "{} ({}) is a thread of the kernel: it has no memory of its own", process.name, process.pid);
         let tables = self.tables_of(process.mm)?;
         let areas = self.areas(process)?;
@@ -112,39 +121,68 @@ impl Kernel {
             }
             if self.arch == Arch::Arm64 {
                 note(&mut notes, "LINUX", 0x401, &registers.thread_pointer.to_le_bytes());
+                // which bits of a return address are its signature (NT_ARM_PAC_MASK), where the processor signs them
+                if self.kernel_signature() != 0 {
+                    let bits = 64 - self.said("NUMBER", "TCR_EL1_T1SZ").unwrap_or(16);
+                    let mask = ((1u64 << 55) - 1) & !((1u64 << bits.clamp(1, 55)) - 1);
+                    note(&mut notes, "LINUX", 0x406, &[mask.to_le_bytes(), mask.to_le_bytes()].concat());
+                }
             }
         }
 
         // pages that are here are written; a stretch that is not is said to be left out, so that a debugger looks in
         // the program's own file and is never shown zeros in place of code
-        let mut parts: Vec<(u64, u64, u64, bool)> = Vec::new();
+        struct Part {
+            start: u64,
+            end: u64,
+            flags: u64,
+            pages: Vec<u64>,
+        }
+        let mut parts: Vec<Part> = Vec::new();
+        let mut held = 0;
         const NOT_MEMORY: u64 = 0x4000 | 0x400; // VM_IO, VM_PFNMAP
         for area in areas.iter().filter(|a| a.flags & NOT_MEMORY == 0) {
-            let mut page = area.start;
-            while page < area.end {
-                let here = area.flags & 7 != 0 && self.has_page(tables, area, page);
-                match parts.last_mut() {
-                    Some((start, end, flags, had)) if *end == page && *had == here && *flags == area.flags && *start >= area.start => *end += PAGE,
-                    _ => parts.push((page, page + PAGE, area.flags, here)),
+            let first = parts.len();
+            let mut at = area.start;
+            let pages = if area.flags & 7 == 0 { Vec::new() } else { self.pages_of(tables, area)? };
+            held += pages.len() as u64;
+            ensure!(held <= self.memory.size() / PAGE * 4 + (1 << 20), "more pages than a process of this machine can have");
+            for (address, page) in pages {
+                if address > at {
+                    parts.push(Part { start: at, end: address, flags: area.flags, pages: Vec::new() });
                 }
-                page += PAGE;
+                match parts[first..].last_mut() {
+                    Some(part) if part.end == address && !part.pages.is_empty() => {
+                        part.pages.push(page);
+                        part.end += PAGE;
+                    }
+                    _ => parts.push(Part { start: address, end: address + PAGE, flags: area.flags, pages: vec![page] }),
+                }
+                at = address + PAGE;
+            }
+            if at < area.end {
+                parts.push(Part { start: at, end: area.end, flags: area.flags, pages: Vec::new() });
             }
         }
-        ensure!(parts.len() < 0xfff0, "{} parts of memory are more than a core file has room for", parts.len());
 
-        let mut out = BufWriter::with_capacity(1 << 20, File::create(to).with_context(|| format!("cannot write {}", to.display()))?);
-        let headers = 64 + 56 * (parts.len() as u64 + 1);
+        // more headers than the ELF header can count are counted in the first section header, as the kernel does it
+        const MOST: usize = 0xffff;
+        let count = parts.len() + 1;
+        let many = count >= MOST;
+        let headers = 64 + 56 * count as u64;
+        let first = (headers + notes.len() as u64).next_multiple_of(PAGE);
+        let end = first + parts.iter().map(|p| p.pages.len() as u64 * PAGE).sum::<u64>();
         let machine: u16 = if self.arch == Arch::Arm64 { 183 } else { 62 };
         let mut head = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         for half in [4u16, machine] {
             head.extend(half.to_le_bytes());
         }
         head.extend(1u32.to_le_bytes());
-        for word in [0u64, 64, 0] {
+        for word in [0u64, 64, if many { end } else { 0 }] {
             head.extend(word.to_le_bytes());
         }
         head.extend(0u32.to_le_bytes());
-        for half in [64u16, 56, parts.len() as u16 + 1, 0, 0, 0] {
+        for half in [64u16, 56, count.min(MOST) as u16, if many { 64 } else { 0 }, u16::from(many), 0] {
             head.extend(half.to_le_bytes());
         }
         out.write_all(&head)?;
@@ -158,33 +196,29 @@ impl Kernel {
             out.write_all(&raw)
         };
         header(4, 0, headers, 0, notes.len() as u64, 0, 4)?;
-        let first = (headers + notes.len() as u64).next_multiple_of(PAGE);
         let (mut at, mut missing) = (first, 0);
-        for (start, end, flags, here) in &parts {
-            let elf = (if flags & READ != 0 { 4 } else { 0 }) | (if flags & WRITE != 0 { 2 } else { 0 }) | (if flags & EXEC != 0 { 1 } else { 0 });
-            let size = end - start;
-            header(1, elf, at, *start, if *here { size } else { 0 }, size, PAGE)?;
-            if *here { at += size } else if flags & 7 != 0 { missing += size }
+        for part in &parts {
+            let elf = (if part.flags & READ != 0 { 4 } else { 0 }) | (if part.flags & WRITE != 0 { 2 } else { 0 }) | (if part.flags & EXEC != 0 { 1 } else { 0 });
+            let here = part.pages.len() as u64 * PAGE;
+            header(1, elf, at, part.start, here, part.end - part.start, PAGE)?;
+            at += here;
+            missing += if here == 0 && part.flags & 7 != 0 { part.end - part.start } else { 0 };
         }
         out.write_all(&notes)?;
         out.seek(SeekFrom::Start(first))?;
-        let mut area = areas.iter().peekable();
-        for (start, end, _, _) in parts.iter().filter(|(.., here)| *here) {
-            while area.peek().is_some_and(|a| a.end <= *start) {
-                area.next();
-            }
-            let area = area.peek().context("a part outside every area")?;
-            for page in (*start..*end).step_by(PAGE as usize) {
-                let bytes = self.user_page(tables, area, page).with_context(|| format!("the page at {page:#x} is gone"))?;
-                if bytes.iter().all(|b| *b == 0) { out.seek_relative(PAGE as i64)? } else { out.write_all(&bytes)? }
-            }
+        for page in parts.iter().flat_map(|part| &part.pages) {
+            let mut bytes = [0; PAGE as usize];
+            self.memory.read(*page, &mut bytes)?;
+            if bytes == [0; PAGE as usize] { out.seek_relative(PAGE as i64)? } else { out.write_all(&bytes)? }
         }
-        out.into_inner()?.set_len(at)?;
-        Ok(Written { threads: threads.len(), bytes: at, missing })
-    }
-
-    fn has_page(&self, tables: u64, area: &Area, page: u64) -> bool {
-        self.translate(tables, page).is_some() || self.user_page(tables, area, page).is_some()
+        if many {
+            let mut section = [0; 64];
+            section[32..40].copy_from_slice(&1u64.to_le_bytes());
+            section[44..48].copy_from_slice(&(count as u32).to_le_bytes());
+            out.write_all(&section)?;
+        }
+        out.flush()?;
+        Ok(Written { threads: threads.len(), bytes: end - first, missing, length: end + if many { 64 } else { 0 } })
     }
 
     /// NT_PRSTATUS: who the thread is, and its registers. Its numbers are those of its own pid namespace, as in a core
