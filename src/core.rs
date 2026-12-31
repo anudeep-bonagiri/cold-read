@@ -36,7 +36,7 @@ impl Kernel {
     /// Where the kernel put a thread's registers when it came in from its program: the top of its kernel stack.
     pub fn registers(&self, thread: &Task) -> Result<Registers> {
         if let (Some(state), Some(processor)) = (&self.state, self.on_processor(thread)?) {
-            if let Some(held) = crate::processor::registers(state, processor, self.arch)? {
+            if let (held, true) = crate::processor::registers(state, processor, self.arch)? {
                 return Ok(held);
             }
         }
@@ -172,35 +172,13 @@ impl Kernel {
         let headers = 64 + 56 * count as u64;
         let first = (headers + notes.len() as u64).next_multiple_of(PAGE);
         let end = first + parts.iter().map(|p| p.pages.len() as u64 * PAGE).sum::<u64>();
-        let machine: u16 = if self.arch == Arch::Arm64 { 183 } else { 62 };
-        let mut head = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        for half in [4u16, machine] {
-            head.extend(half.to_le_bytes());
-        }
-        head.extend(1u32.to_le_bytes());
-        for word in [0u64, 64, if many { end } else { 0 }] {
-            head.extend(word.to_le_bytes());
-        }
-        head.extend(0u32.to_le_bytes());
-        for half in [64u16, 56, count.min(MOST) as u16, if many { 64 } else { 0 }, u16::from(many), 0] {
-            head.extend(half.to_le_bytes());
-        }
-        out.write_all(&head)?;
-        let mut header = |kind: u32, flags: u32, at: u64, address: u64, in_file: u64, size: u64, align: u64| {
-            let mut raw = Vec::with_capacity(56);
-            raw.extend(kind.to_le_bytes());
-            raw.extend(flags.to_le_bytes());
-            for word in [at, address, 0, in_file, size, align] {
-                raw.extend(word.to_le_bytes());
-            }
-            out.write_all(&raw)
-        };
-        header(4, 0, headers, 0, notes.len() as u64, 0, 4)?;
+        out.write_all(&elf(self.arch, count.min(MOST) as u16, if many { end } else { 0 }, u16::from(many)))?;
+        out.write_all(&header(4, 0, [headers, 0, 0, notes.len() as u64, 0, 4]))?;
         let (mut at, mut missing) = (first, 0);
         for part in &parts {
-            let elf = (if part.flags & READ != 0 { 4 } else { 0 }) | (if part.flags & WRITE != 0 { 2 } else { 0 }) | (if part.flags & EXEC != 0 { 1 } else { 0 });
+            let elf_flags = (if part.flags & READ != 0 { 4 } else { 0 }) | (if part.flags & WRITE != 0 { 2 } else { 0 }) | (if part.flags & EXEC != 0 { 1 } else { 0 });
             let here = part.pages.len() as u64 * PAGE;
-            header(1, elf, at, part.start, here, part.end - part.start, PAGE)?;
+            out.write_all(&header(1, elf_flags, [at, part.start, 0, here, part.end - part.start, PAGE]))?;
             at += here;
             missing += if here == 0 && part.flags & 7 != 0 { part.end - part.start } else { 0 };
         }
@@ -219,6 +197,57 @@ impl Kernel {
         }
         out.flush()?;
         Ok(Written { threads: threads.len(), bytes: end - first, missing, length: end + if many { 64 } else { 0 } })
+    }
+
+    /// The whole memory as the crash dump a kernel leaves of itself (/proc/vmcore), which drgn and crash read: a note
+    /// with the registers of each processor, one with the kernel's page about itself, and the memory by its physical
+    /// addresses. What the machine never wrote takes no room on the disk.
+    pub fn write_dump(&self, out: &mut (impl Write + Seek)) -> Result<u64> {
+        let mut notes = Vec::new();
+        for (cpu, at) in self.current()?.into_iter().enumerate() {
+            let Some(state) = self.state.as_deref().filter(|state| cpu < crate::processor::processors(state)) else { break };
+            let (registers, _) = crate::processor::registers(state, cpu, self.arch)?;
+            let pid = self.get(at, "task_struct", "pid").unwrap_or(0) as u32;
+            let mut raw = vec![0; 112];
+            raw[32..36].copy_from_slice(&pid.to_le_bytes());
+            raw.extend(registers.general.iter().flat_map(|word| word.to_le_bytes()));
+            raw.extend(0u64.to_le_bytes());
+            note(&mut notes, "CORE", 1, &raw);
+        }
+        note(&mut notes, "VMCOREINFO", 0, format!("{}\n", self.info).as_bytes());
+        // the kernel's own address for all of the machine's memory
+        let linear = match self.arch {
+            Arch::X86_64 => self.u64(self.symbol("page_offset_base")?)?,
+            Arch::Arm64 => {
+                let bits = self.said("NUMBER", "VA_BITS").context("the kernel does not say how long its addresses are")?;
+                let from = self.info.lines().find_map(|l| l.strip_prefix("NUMBER(PHYS_OFFSET)=0x")).and_then(|v| u64::from_str_radix(v, 16).ok()).context("the kernel does not say where its memory begins")?;
+                (u64::MAX << bits.clamp(36, 52)).wrapping_sub(from)
+            }
+        };
+        let mut parts: Vec<_> = self.memory.stretches.iter().filter(|s| s.size > 0).map(|s| (s.offset, linear.wrapping_add(s.at), s.at, s.size)).collect();
+        // and the kernel's image, which has addresses of its own: whoever reads the dump needs its page tables first
+        let image = self.symbol("_stext")? & !(PAGE - 1);
+        let at = self.translate(self.tables, image).context("the kernel's image is not mapped")?;
+        parts.insert(0, (self.memory.offset_of(at).context("the kernel's image is not in the memory")?, image, at, (self.symbol("_end")? - image).next_multiple_of(PAGE)));
+        let headers = 64 + 56 * (parts.len() as u64 + 1);
+        let first = (headers + notes.len() as u64).next_multiple_of(PAGE);
+        out.write_all(&elf(self.arch, parts.len() as u16 + 1, 0, 0))?;
+        out.write_all(&header(4, 0, [headers, 0, 0, notes.len() as u64, notes.len() as u64, 4]))?;
+        for (offset, address, at, size) in parts {
+            out.write_all(&header(1, 7, [first + offset, address, at, size, size, PAGE]))?;
+        }
+        out.write_all(&notes)?;
+        let mut bytes = vec![0; 1 << 20];
+        for (from, size) in self.memory.held() {
+            out.seek(SeekFrom::Start(first + from))?;
+            for at in (from..from + size).step_by(bytes.len()) {
+                let part = &mut bytes[..(from + size - at).min(1 << 20) as usize];
+                self.memory.read_offset(at, part)?;
+                out.write_all(part)?;
+            }
+        }
+        out.flush()?;
+        Ok(first + self.memory.size())
     }
 
     /// NT_PRSTATUS: who the thread is, and its registers. Its numbers are those of its own pid namespace, as in a core
@@ -256,6 +285,23 @@ impl Kernel {
         raw.truncate(end);
         Ok(raw)
     }
+}
+
+/// The head of an ELF core file with `count` program headers behind it, and with sections, if any, at `sections`.
+fn elf(arch: Arch, count: u16, sections: u64, how_many: u16) -> Vec<u8> {
+    let machine: u16 = if arch == Arch::Arm64 { 183 } else { 62 };
+    let mut head = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    head.extend([4u16, machine].iter().flat_map(|half| half.to_le_bytes()));
+    head.extend(1u32.to_le_bytes());
+    head.extend([0u64, 64, sections].iter().flat_map(|word| word.to_le_bytes()));
+    head.extend(0u32.to_le_bytes());
+    head.extend([64u16, 56, count, if how_many > 0 { 64 } else { 0 }, how_many, 0].iter().flat_map(|half| half.to_le_bytes()));
+    head
+}
+
+/// A program header. `words`: where in the file, address, physical address, size in the file, size, alignment.
+fn header(kind: u32, flags: u32, words: [u64; 6]) -> Vec<u8> {
+    [kind, flags].iter().flat_map(|half| half.to_le_bytes()).chain(words.iter().flat_map(|word| word.to_le_bytes())).collect()
 }
 
 fn files(areas: &[Area]) -> Vec<u8> {

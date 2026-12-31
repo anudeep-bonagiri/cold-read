@@ -115,6 +115,11 @@ enum Command {
         #[arg(long)]
         small: bool,
     },
+    /// Writes the whole memory as a crash dump of the kernel's, for drgn and crash
+    Dump {
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// Writes a core file of a process, for gdb and any other tool that reads one
     Core {
         pid: u32,
@@ -370,6 +375,13 @@ fn main() -> Result<()> {
                 let registers = kernel.registers(&thread)?;
                 println!("{:>6} {:>4} {}", thread.pid, registers.call, thread.name);
             }
+        }
+        Command::Dump { output } => {
+            let mut out = BufWriter::with_capacity(1 << 20, create(&output)?);
+            let length = kernel.write_dump(&mut out)?;
+            out.flush()?;
+            out.get_ref().set_len(length)?;
+            println!("{}: {} MiB, of which the machine had written {}", output.display(), length >> 20, kernel.memory.held().iter().map(|(_, size)| size).sum::<u64>() >> 20);
         }
         Command::Core { pid, output } => {
             let process = one(pid)?;

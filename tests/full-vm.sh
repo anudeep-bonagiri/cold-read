@@ -20,5 +20,22 @@ read_it files 1 > files.txt; has "its files" "eventpoll" files.txt
 read_it maps 1 > maps.txt; has "its program" "/usr/lib/systemd/systemd" maps.txt
 read_it core 1 -o systemd.core; has "a core file" "ELF 64-bit.*core file" <(sudo file systemd.core)
 read_it check | tee check.txt
+# drgn reads the same point with the debug symbols Debian publishes for this kernel, and has no code in common with this
+release=$(awk '/^Linux/ {print $2; exit}' kernel.txt); version=$(sed -nE 's/.*Linux version .* Debian ([0-9.]+-[0-9]+) .*/\1/p' dmesg.txt | head -1)
+for from in deb.debian.org/debian/pool security.debian.org/debian-security/pool/updates; do curl -fsSL -o dbg.deb "https://$from/main/l/linux/linux-image-$release-dbg_${version}_amd64.deb" && break || true; done
+dpkg-deb --fsys-tarfile dbg.deb | tar x --wildcards "*/boot/vmlinux-$release"; symbols=$(find . -name "vmlinux-$release" -type f | head -1)
+read_it dump -o point.dump; cat > list.py <<'PY'
+import sys
+import drgn
+from drgn.helpers.linux import for_each_task, task_state_to_char
+prog = drgn.Program()
+prog.set_core_dump(sys.argv[1])
+prog.load_debug_info([sys.argv[2]])
+for task in sorted(for_each_task(prog), key=lambda t: t.pid.value_()):
+    if task.pid == task.tgid:
+        print(task.pid.value_(), task.real_parent.tgid.value_() if task.pid else 0, task_state_to_char(task), task.comm.string_().decode())
+PY
+sudo python3 list.py point.dump "$symbols" > drgn.txt; awk 'NR > 1 {print $1, $3, $5, $6}' ps.txt > own.txt
+if [ -s drgn.txt ] && diff <(awk '{print $1, $2, $3, $4}' drgn.txt) own.txt; then echo "ok    drgn, on cold-read's dump, lists the same $(wc -l < own.txt) processes"; else echo "FAIL  drgn: $(tail -3 drgn.txt)"; fails=$((fails + 1)); fi
 vx machine stop "$m" >/dev/null 2>&1 || true
 echo "$fails failed"; exit "$fails"
