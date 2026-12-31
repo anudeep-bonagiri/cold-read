@@ -18,7 +18,7 @@ read_it dmesg > dmesg.txt; has "the log" "Linux version" dmesg.txt
 read_it why 1 --stack > why.txt; has "systemd waits in epoll" "waits in epoll_wait" why.txt; has "its stack in the kernel" "do_epoll_wait|ep_poll" why.txt
 read_it files 1 > files.txt; has "its files" "eventpoll" files.txt
 read_it maps 1 > maps.txt; has "its program" "/usr/lib/systemd/systemd" maps.txt
-read_it core 1 -o systemd.core; has "a core file" "ELF 64-bit.*core file" <(file systemd.core 2>/dev/null || echo "$(head -c4 systemd.core)")
+read_it core 1 -o systemd.core; has "a core file" "ELF 64-bit.*core file" <(sudo file systemd.core)
 read_it check | tee check.txt
 vx machine stop "$m" >/dev/null 2>&1 || true
 echo "$fails failed"; exit "$fails"
