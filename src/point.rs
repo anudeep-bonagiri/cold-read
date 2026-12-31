@@ -10,17 +10,17 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use fjall::{Database, KeyspaceCreateOptions};
 
+use crate::memory::{PAGE, Stream};
 use crate::wire;
 
 const RECORD: &str = "/var/lib/virtax/worker/state.rows";
-const BLOCK: u64 = 4096;
-const SEGMENT: u64 = 64 << 20;
 
 pub struct Point {
     pub id: String,
     pub machine: String,
     /// From the lowest to the highest.
     pub layers: Vec<String>,
+    pub size: u64,
     /// `virtax.vmm.saved.State`, where the pool is a file or a disk of this worker.
     pub state: Option<Vec<u8>>,
 }
@@ -79,7 +79,7 @@ impl Record {
 
     /// Every point of the cluster with memory: its id and its machine's.
     pub fn points(&self) -> Result<Vec<Point>> {
-        // cluster.proto: TakenHere { point = 1, of = 2: Taken { memory = 2: MemoryRegion { layers = 3 } }, machine = 3 }
+        // cluster.proto: TakenHere { point = 1, of = 2: Taken { memory = 2: MemoryRegion { size = 2, layers = 3 } }, machine = 3 }
         // and model.proto: Point { id = 1, of = 2 }
         let of: std::collections::HashMap<String, String> = self.rows("points")?.iter().map(|row| (wire::text(row, 1), wire::text(row, 2))).collect();
         Ok(self
@@ -89,6 +89,7 @@ impl Record {
                 id: wire::text(row, 1),
                 machine: of.get(&wire::text(row, 1)).cloned().unwrap_or_default(),
                 layers: wire::all(wire::bytes(row, 2), 2).flat_map(|region| wire::all(region, 3)).map(|name| String::from_utf8_lossy(name).into_owned()).collect(),
+                size: wire::all(wire::bytes(row, 2), 2).map(|region| wire::number(region, 2)).sum(),
                 state: None,
             })
             .collect())
@@ -103,34 +104,46 @@ impl Record {
         Ok(point)
     }
 
-    /// storage.proto: Segment { on = 1, at = 2, sealed = 5 { layer = 1: StoredLayerName { state = 3 } } }
-    fn state(&self, id: &str) -> Result<Option<Vec<u8>>> {
-        let named = |held: &[u8], layer: u32| wire::text(wire::bytes(held, layer), 3) == id;
-        let places: Vec<(String, u64)> = self
-            .rows("segments")?
-            .iter()
-            .filter(|row| named(wire::bytes(row, 5), 1) || named(wire::bytes(row, 4), 2))
-            .map(|row| (wire::text(row, 1), wire::number(row, 2)))
-            .collect();
-        let pools = pools()?;
-        for (on, at) in &places {
-            let path = pools.get(on).with_context(|| format!("the pool {on} is not a file or a disk of this worker"))?;
-            let pool = fs::File::open(path).with_context(|| format!("cannot open the pool {path}"))?;
-            // worker/storage/src/engine/format.rs: a segment's own header, then the state's, then the state
-            for block in 1..4 {
-                let mut header = vec![0; BLOCK as usize];
-                pool.read_exact_at(&mut header, at + block * BLOCK)?;
-                if &header[..4] != b"VXSV" {
-                    continue;
-                }
-                let length = u64::from_le_bytes(header[16..24].try_into()?);
-                ensure!((block + 1) * BLOCK + length <= SEGMENT, "the state is {length} bytes, more than this reads");
-                let mut state = vec![0; length as usize];
-                pool.read_exact_at(&mut state, at + (block + 1) * BLOCK)?;
-                return Ok(Some(state));
+    /// Where the pool holds the layer of memory `name` (2) or the state of the point `name` (3).
+    /// storage.proto: Segment { on = 1, at = 2, held = 4 { layer = 2 }, sealed = 5 { layer = 1 } }, and a layer is a
+    /// StoredLayerName { disk = 1, memory = 2, state = 3 }
+    fn stream(&self, kind: u32, name: &str) -> Result<Stream> {
+        let is = |layer: &[u8]| wire::text(layer, kind) == name;
+        let rows = self.rows("segments")?;
+        let places = rows.iter().filter(|row| is(wire::bytes(wire::bytes(row, 5), 1)) || is(wire::bytes(wire::bytes(row, 4), 2)));
+        let (mut pool, mut segments) = (None, Vec::new());
+        for row in places {
+            let (on, at) = (wire::text(row, 1), wire::number(row, 2));
+            if pool.is_none() {
+                let path = pools()?.remove(&on).with_context(|| format!("it is in the pool {on}, which is not a file or a disk of this worker"))?;
+                pool = Some(fs::File::open(&path).with_context(|| format!("cannot open the pool {path}"))?);
+            }
+            let mut header = [0; 16];
+            pool.as_ref().context("no pool")?.read_exact_at(&mut header, at)?;
+            // a place that is held and not yet written has no header
+            if &header[..4] == b"VXSG" {
+                segments.push((u32::from_le_bytes(header[8..12].try_into()?), at));
             }
         }
-        bail!("the state of {id} is not found in the pool ({} places)", places.len())
+        segments.sort_unstable();
+        ensure!(segments.iter().enumerate().all(|(i, (ordinal, _))| *ordinal as usize == i), "the pool does not hold all of {name}");
+        Ok(Stream { pool: pool.with_context(|| format!("the pool holds nothing of {name}"))?, segments: segments.into_iter().map(|(_, at)| at).collect() })
+    }
+
+    pub fn layer(&self, name: &str) -> Result<Stream> {
+        self.stream(2, name)
+    }
+
+    fn state(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        let stream = self.stream(3, id)?;
+        let mut header = [0; 24];
+        stream.read(0, &mut header)?;
+        ensure!(&header[..4] == b"VXSV", "the pool has something else in place of the state of {id}");
+        let length = u64::from_le_bytes(header[16..24].try_into()?);
+        ensure!(length <= 1 << 30, "a state of {length} bytes cannot be right");
+        let mut state = vec![0; length as usize];
+        stream.read(PAGE, &mut state)?;
+        Ok(Some(state))
     }
 }
 

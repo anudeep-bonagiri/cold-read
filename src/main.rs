@@ -23,7 +23,6 @@ const TYPES: &[(&str, Arch, &[u8])] = &[
     ("6.18.66", Arch::Arm64, include_bytes!("../profiles/6.18.66-arm64.btf")),
     ("6.18.66", Arch::X86_64, include_bytes!("../profiles/6.18.66-x86-64.btf")),
 ];
-const HELD: &str = "/var/lib/virtax/worker/held.json";
 
 /// Reads a virtax point from the outside. No machine is started and nothing is written to the point.
 #[derive(Parser)]
@@ -39,7 +38,7 @@ struct Of {
     /// A point, by its id
     #[arg(long, global = true)]
     point: Option<String>,
-    /// A machine on this worker: its newest point
+    /// A machine: its newest point
     #[arg(long, global = true)]
     machine: Option<String>,
     /// A copy of a machine's memory in a file
@@ -85,6 +84,14 @@ enum Command {
     },
     /// The call into the kernel each of a process's threads is in
     Calls { pid: u32 },
+    /// Writes a copy of the point's memory that --file reads on any computer
+    Copy {
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Only the pages the other commands read of it: enough for them, and small
+        #[arg(long)]
+        small: bool,
+    },
     /// Writes a core file of a process, for gdb and any other tool that reads one
     Core {
         pid: u32,
@@ -93,23 +100,28 @@ enum Command {
     },
 }
 
-fn layers(machine: &str) -> Result<Vec<String>> {
-    let held: serde_json::Value = serde_json::from_slice(&std::fs::read(HELD).with_context(|| format!("cannot read {HELD}: run this as root on a virtax worker"))?)?;
-    let regions = held[machine]["regions"].as_array().with_context(|| format!("this worker holds no machine {machine}"))?;
-    let region = regions.first().context("the machine has no memory here")?;
-    Ok(region["under"].as_array().into_iter().flatten().filter_map(|name| name.as_str().map(str::to_owned)).collect())
-}
-
 fn open(of: &Of) -> Result<Kernel> {
     let mut state = None;
     let memory = match (&of.file, &of.point, &of.machine) {
-        (Some(file), ..) => Memory::of_file(file)?,
-        (_, Some(point), _) => {
-            let point = point::Record::open()?.point(point)?;
-            state = point.state;
-            Memory::of_layers(&point.layers)?
+        (Some(file), ..) => {
+            let (memory, held) = Memory::of_file(file)?;
+            state = held;
+            memory
         }
-        (.., Some(machine)) => Memory::of_layers(&layers(machine)?)?,
+        (_, Some(point), _) => {
+            let record = point::Record::open()?;
+            let point = record.point(point)?;
+            state = point.state;
+            Memory::of_layers(&point.layers, point.size, |name| record.layer(name))?
+        }
+        (.., Some(machine)) => {
+            // the newest: the one of the most layers, or of the last made
+            let record = point::Record::open()?;
+            let newest = record.points()?.into_iter().filter(|p| p.machine == *machine).max_by_key(|p| p.layers.len()).with_context(|| format!("machine {machine} has no point: capture one with vx machine capture {machine}"))?;
+            let point = record.point(&newest.id)?;
+            state = point.state;
+            Memory::of_layers(&point.layers, point.size, |name| record.layer(name))?
+        }
         _ => anyhow::bail!("say what to read: --point ID, --machine ID or --file PATH"),
     };
     let mut kernel = Kernel::find(memory, |release, arch| match &of.types {
@@ -206,6 +218,21 @@ fn main() -> Result<()> {
             let (bytes, missing) = kernel.contents(file)?;
             std::fs::write(&output, &bytes)?;
             println!("{path}: {} bytes to {}, {missing} of them not in memory and written as zeros", bytes.len(), output.display());
+        }
+        Command::Copy { output, small } => {
+            if small {
+                kernel.log()?;
+                kernel.check()?;
+                for process in kernel.processes()? {
+                    let _ = (kernel.command(&process), kernel.files(&process), kernel.areas(&process), kernel.threads(&process), kernel.why(&process));
+                    if process.mm != 0 && process.parent != 0 && process.uid == 0 && kernel.areas(&process)?.iter().map(|a| a.end - a.start).sum::<u64>() < 256 << 20 {
+                        let _ = kernel.write_core(&process, std::path::Path::new("/dev/null"));
+                        let _ = kernel.program(&process).and_then(|(file, _)| kernel.contents(file));
+                    }
+                }
+            }
+            let bytes = kernel.memory.copy(&output, kernel.state.as_deref(), small)?;
+            println!("{}: {} KiB of memory in {} KiB", output.display(), bytes >> 10, std::fs::metadata(&output)?.len() >> 10);
         }
         Command::Calls { pid } => {
             for thread in kernel.threads(&one(pid)?)? {

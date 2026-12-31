@@ -88,10 +88,11 @@ impl Kernel {
             while at < from + length {
                 let part = &mut bytes[..(from + length - at).min(AT_ONCE as u64) as usize];
                 memory.read_offset(at, part)?;
-                for page in part.chunks(PAGE as usize) {
+                for (i, page) in part.chunks(PAGE as usize).enumerate() {
                     // the kernel's own copy of the words in its image has a format in place of the release
                     if page.starts_with(HEAD) && page.get(HEAD.len()).is_some_and(u8::is_ascii_digit) {
                         let end = page.iter().position(|b| *b == 0).unwrap_or(page.len());
+                        memory.found.set(Some(at + i as u64 * PAGE));
                         return Ok(String::from_utf8_lossy(&page[..end]).into_owned());
                     }
                 }
