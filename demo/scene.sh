@@ -9,42 +9,48 @@ cold-read() { sudo cold-read "$@"; }
 freeze() { local p; p=$(vx machine capture "$1" --json | jq -r .id); vx point wait "$p" >/dev/null 2>&1; echo "$p"; }
 case $1 in
 hang)
-  say 'memcached 1.5.19 from Docker Hub. It has stopped answering.'
-  run "vx machine exec \$cache -- bash -c 'exec 3<>/dev/tcp/127.0.0.1/11211; echo version >&3; timeout 3 head -1 <&3 || echo no answer'" 1
-  say 'Look inside? The image has no tools.' 0.6
+  say 'memcached 1.5.19, as Docker Hub has it. It has stopped answering.'
+  run "vx machine exec \$cache -- bash -c 'exec 3<>/dev/tcp/127.0.0.1/11211
+      echo version >&3; timeout 3 head -1 <&3 || echo no answer'" 1
+  say 'Look inside? There is nothing to look with.' 0.6
   run "vx machine exec \$cache -- sh -c 'command -v ps strace gdb lsof || echo none of them'" 1.2
   say 'So freeze it, and read its memory from outside.' 0.6
-  run 'point=$(freeze $cache); echo $point' 0.8
-  run 'cold-read --point $point why' 5 ;;
+  run 'point=$(freeze $cache)' 0.6
+  run 'cold-read --point $point why' 2.5
+  say 'A thread waits for a lock that it holds itself. Its authors fixed this in 1.5.20.' 4.5 ;;
 diff)
-  say 'A program keeps an account. Two points, a few seconds apart.'
+  say 'A program keeps an account. Two points of its machine, a few seconds apart.'
   run 'before=$(freeze $bank)' 0.4
   run "vx machine exec \$bank -- sh -c 'touch /tmp/go; until test -e /tmp/done; do sleep 0.1; done'" 0.4
-  run 'after=$(freeze $bank)' 0.8
-  say 'Who wrote what in between?' 0.5
-  run 'time cold-read diff $before $after --lines 6' 4.5
+  run 'after=$(freeze $bank)' 0.6
+  say 'Who wrote what in between?' 0.4
+  run 'cold-read diff $before $after --lines 5' 3.5
   pid=$(cold-read --point "$after" ps | awk '$7 == "/tmp/ledger" {print $1}')
-  run "cold-read diff \$before \$after --pid $pid --lines 1 | head -2" 5 ;;
+  run "cold-read diff \$before \$after --pid $pid --lines 1 | head -2" 2.5
+  say 'The layers two points do not share are the pages that were written.' 4 ;;
 dead)
-  say 'This machine does not answer, and virtax says that it runs.'
+  say 'CPython 3.12.6 leaks a little at each look at a TLS session. This machine ran out of memory.'
   run 'vx machine get $dead | grep Phase' 0.8
   run 'timeout 20 vx machine exec $dead -- true' 1
-  say 'A copy of it would be just as dead. Its memory is not.' 0.6
-  run 'cold-read --point $(freeze $dead) dmesg | grep -A4 "Kernel panic"' 5 ;;
+  say 'It is dead, and so would be every fork of it. Its memory still says why.' 0.6
+  run 'point=$(freeze $dead); cold-read --point $point dmesg | grep -E "Kernel panic|Comm:" | head -3' 2
+  run 'cold-read --point $point ps | grep python3' 4 ;;
 liar)
-  say 'This one looks quiet.'
-  run "vx machine exec \$quiet -- sh -c 'for p in /proc/[0-9]*; do cat \$p/comm; done' | sort | uniq -c" 1.5
+  say 'This machine looks quiet.'
+  run "vx machine exec \$quiet -- sh -c 'cat /proc/[0-9]*/comm' | sort | uniq -c" 1.5
   say 'Its own tools were told to leave something out.' 0.6
-  run 'point=$(freeze $quiet); cold-read --point $point check' 3.5
+  run 'point=$(freeze $quiet); cold-read --point $point check' 3
   pid=$(cold-read --point "$point" ps | awk '/helper hide/ {print $1}')
-  say 'The program is deleted from the disk. It is still in memory.' 0.6
-  run "cold-read --point \$point recover $pid -o found && sudo cmp found shop && echo the same, byte for byte" 4 ;;
+  say 'The program is gone from the disk. It is still in memory.' 0.6
+  run "cold-read --point \$point recover $pid -o found" 0.8
+  run 'sudo cmp found shop && echo the same, byte for byte' 4 ;;
 debian)
   say 'A whole VM: Debian with its own kernel. Virtax runs nothing in it.'
   run 'vx machine exec $debian -- true' 1
-  run 'point=$(freeze $debian); cold-read --point $point ps | grep -v "\[" | head -9' 3
-  say 'And drgn can have it as a crash dump.' 0.6
+  run 'point=$(freeze $debian)' 0.4
+  run 'cold-read --point $point ps | awk "NR > 1 {print \$1, \$6}" | sort > ours; head -3 ours' 1.5
+  say 'And another tool can check that: drgn, with the symbols Debian publishes.' 0.6
   run 'cold-read --point $point dump -o debian.dump' 0.8
-  run 'sudo python3 drgn-ps.py debian.dump | sort > drgn.txt; cold-read --point $point ps | awk "NR > 1 {print \$1, \$6}" | sort > own.txt' 0.4
-  run 'wc -l < own.txt; diff drgn.txt own.txt && echo drgn lists the same' 4 ;;
+  run 'sudo python3 drgn-ps.py debian.dump vmlinux | sort > drgns; wc -l < drgns' 0.8
+  run 'cmp ours drgns && echo the same processes' 4 ;;
 esac
