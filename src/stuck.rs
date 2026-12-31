@@ -160,7 +160,7 @@ impl Kernel {
         })
     }
 
-    fn futex(&self, every: &Everybody, process: &Task, threads: &[Task], thread: &Task, [word, how, value]: [u64; 3]) -> Result<Wait> {
+    fn futex(&self, every: &Everybody, process: &Task, threads: &[Task], thread: &Task, [word, how, _]: [u64; 3]) -> Result<Wait> {
         let tables = self.tables_of(process.mm)?;
         let mut mutex = [0; 20];
         let whole = self.read_in(tables, word, &mut mutex).is_ok();
@@ -177,14 +177,12 @@ impl Kernel {
                 }
             });
         }
-        let now = u32::from_le_bytes([mutex[0], mutex[1], mutex[2], mutex[3]]);
-        if whole && u64::from(now) == value & 0xffff_ffff {
-            // pthread_join sleeps on the number of the thread, which the kernel clears when that ends; the number is
-            // kept in what glibc has of the thread, beside its thread pointer
-            let near = |t: &&Task| t.pid != thread.pid && t.inside == now && self.registers(t).is_ok_and(|r| r.thread_pointer.abs_diff(word) < 4096);
-            if let Some(ends) = threads.iter().find(near) {
-                return Ok(Wait { what: format!("for {} ({}) to end", ends.name, ends.pid), on: For::Thread(ends.pid) });
-            }
+        // pthread_join sleeps on a word glibc keeps of the other thread, just below or above its thread pointer. The
+        // kernel itself clears it when that thread ends, so it is waited for as shared, which nothing else there is
+        const PRIVATE: u64 = 128;
+        let near = |t: &&Task| t.pid != thread.pid && self.registers(t).is_ok_and(|r| r.thread_pointer.abs_diff(word) < 4096);
+        if let Some(ends) = threads.iter().filter(|_| how & PRIVATE == 0).find(near) {
+            return Ok(Wait { what: format!("for {} ({}) to end", ends.name, ends.pid), on: For::Thread(ends.pid) });
         }
         Ok(Wait { what: format!("on the word at {word:#x}"), on: For::Open })
     }

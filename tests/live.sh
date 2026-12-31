@@ -8,11 +8,11 @@ bin=$(realpath "$1"); here=$(cd "$(dirname "$0")" && pwd); shift
 if [ "${1:-}" != --one ]; then
   # forks is not for a virtual machine on a Mac: the interrupt controller macOS 27 gives a machine in a machine crashed
   # under it (Hypervisor, EmulatedVgic::write_end_of_interrupt_register), and took everything with it
-  parts=${*:-calls shop dead diff grown $([ "$(uname -m)" = x86_64 ] && echo forks)}; logs=$(mktemp -d)
+  parts=${*:-calls shop dead waits diff grown $([ "$(uname -m)" = x86_64 ] && echo forks)}; logs=$(mktemp -d)
   clear() { for old in $(vx machine list --json | jq -r '.machines[] | select(.name | startswith("cold-read-")) | .id'); do (vx machine stop "$old" --force; vx machine remove "$old") >/dev/null 2>&1 & done; wait; }
   clear
   [ -n "$(vx network list --json | jq -r '.networks[0].id // empty')" ] || vx network create --name lab --json >/dev/null
-  gcc -O1 -g -static -o "$logs/shop" "$here/shop.c" -lpthread 2>/dev/null; gcc -O1 -g -static -o "$logs/ledger" "$here/ledger.c"; gcc -O1 -shared -fPIC -o "$logs/hide.so" "$here/hide.c" -ldl
+  gcc -O1 -g -static -o "$logs/shop" "$here/shop.c" -lpthread 2>/dev/null; gcc -O1 -g -static -o "$logs/ledger" "$here/ledger.c"; gcc -O1 -g -static -o "$logs/waits" "$here/waits.c" -lpthread; gcc -O1 -shared -fPIC -o "$logs/hide.so" "$here/hide.c" -ldl
   for part in $parts; do (built=$logs "$0" "$bin" --one "$part" > "$logs/$part.log" 2>&1 || echo "FAIL  $part stopped early" >> "$logs/$part.log") & done; wait; clear
   for part in $parts; do cat "$logs/$part.log"; done
   echo "$(cat "$logs"/*.log | grep -c '^ok ') ok, $(cat "$logs"/*.log | grep -c '^FAIL') failed"; ! grep -q '^FAIL' "$logs"/*.log; exit
@@ -72,7 +72,7 @@ read_it check > check.txt; has "and says that it is no thread of the kernel" "ca
 has "and that its program is gone from the disk" "no longer on the disk: /tmp/helper" check.txt
 read_it recover "$helper" -o helper >/dev/null; mine helper; if cmp -s helper shop; then ok "the deleted program, out of memory, is the same byte for byte"; else bad "the deleted program"; fi
 read_it files "$helper" > files.txt; has "and the file it deleted is still open" "/tmp/secret.txt" files.txt
-read_it why "$shop" > why.txt; has "the deadlock is named" "deadlock: (pay .* waits for audit|audit .* waits for pay).* and back" why.txt
+read_it why "$shop" > why.txt; has "the deadlock is named" "stuck for good: (pay .* held by audit|audit .* held by pay).* the last for the first" why.txt
 has "a thread that was running is seen on its processor" "spin +was running, on processor" why.txt
 read_it core "$shop" -o shop.core >/dev/null; mine shop.core
 gdb -nx -batch -ex "file shop" -ex "core-file shop.core" -ex "thread apply all bt" > gdb.txt 2>&1 || true
@@ -81,7 +81,11 @@ has "gdb: spin was counting, from its processor's registers" "^#0 .*count_foreve
 # it counts in a register. Without the state of the processors, the last to be known of it is from when the kernel's
 # clock last stopped it; with it, it is how far it was when the machine was frozen
 read_it copy -o whole.mem >/dev/null; mine whole.mem; python3 "$here/without_state.py" whole.mem bare.mem
-counted() { "$bin" --file "$1" core "$shop" -o "$1.core" >/dev/null; gdb -nx -batch -ex "file shop" -ex "core-file $1.core" -ex 'thread apply all printf "%s %ld\n", "at", $'"$([ "$arch" = arm64 ] && echo x19 || echo rbx)" 2>/dev/null | grep -A3 "count_forever\|^Thread" | awk '/^at/ {print $2}' | sort -n | tail -1; }
+spin=$(read_it ps --threads | awk '$NF == "spin" {print $2}')
+counted() {
+  "$bin" --file "$1" core "$shop" -o "$1.core" >/dev/null
+  gdb -nx -batch -ex "file shop" -ex "core-file $1.core" -ex 'thread apply all printf "at %ld\n", $'"$([ "$arch" = arm64 ] && echo x19 || echo rbx)" 2>/dev/null | awk -v of="(LWP $spin)" '/^Thread/ {mine = index($0, of)} /^at/ && mine {print $2}'
+}
 new=$(counted whole.mem); old=$(counted bare.mem)
 if [ "$new" -gt "$old" ] && [ "$old" -gt 0 ]; then ok "gdb: it had counted to $new, and $((new - old)) of that is only in the saved processor"; else bad "it had counted to $new and to $old"; fi
 if [ "$(grep -c '^Thread' gdb.txt)" = 4 ]; then ok "gdb: four threads"; else bad "gdb: $(grep -c '^Thread' gdb.txt) threads"; fi
@@ -94,7 +98,7 @@ if cmp -s here.mem pool.mem; then ok "every page the worker holds is the same in
 vx machine stop "$m" >/dev/null 2>&1; vx machine remove "$m" >/dev/null 2>&1 || true
 sleep 3
 if [ "$before" = "$(read_it ps --threads)" ]; then ok "the same processes are read from it"; else bad "the same processes"; fi
-read_it why "$shop" > why.txt; has "and the same deadlock" "deadlock: " why.txt ;;
+read_it why "$shop" > why.txt; has "and the same deadlock" "stuck for good: " why.txt ;;
 dead)
 echo "--- a machine whose kernel is dead"
 m=$(make dead $debian --memory 512M -- sleep infinity)
@@ -106,6 +110,19 @@ has "and virtax still says that it runs" "Phase: running" <(vx machine get "$m")
 p=$(freeze "$m"); read_it dmesg > dmesg.txt
 has "its log has the panic" "Kernel panic - not syncing: sysrq triggered crash" dmesg.txt; has "and who caused it" "Comm: sh" dmesg.txt
 read_it ps > ps.txt; has "its processes are still listed" "sleep infinity" ps.txt ;;
+waits)
+echo "--- every way to wait for good"
+m=$(make waits $debian --memory 512M -- sleep infinity); answers
+vx machine fs write "$m" /tmp/waits --input "$built/waits" --mode 755 >/dev/null
+(timeout 100 vx machine exec "$m" -- sh -c 'for kind in forked twice pipes sockets files; do /tmp/waits $kind & done; wait' >/dev/null 2>&1 || true) &
+until_inside 'test $(cat /proc/[0-9]*/comm | grep -cE "^(forked|twice|pipes|sockets|files)") = 9'; sleep 1
+p=$(freeze "$m"); read_it why | tee why.txt
+has "a lock held by a thread that a fork left behind" "forked-child \([0-9]+\) waits for the lock at 0x[0-9a-f]+, held by a thread of forked \([0-9]+\), which it was forked from" why.txt
+has "a lock its own thread holds already" "twice \([0-9]+\) waits for the lock at 0x[0-9a-f]+, which it holds itself" why.txt
+has "a child that writes to a pipe nobody reads, and a parent that waits for it to end" "pipes \([0-9]+\) waits for its child pipes-child \([0-9]+\) to end; pipes-child \([0-9]+\) waits to write to pipe:\[[0-9]+\], which is full, which only pipes \([0-9]+\) can read from" why.txt
+has "two that both write to each other" "sockets(-child)? \([0-9]+\) waits to write to a unix socket, which is full, which only sockets(-child)? \([0-9]+\) can read from; sockets" why.txt
+has "a lock of a file" "files \([0-9]+\) waits for its child files-child \([0-9]+\) to end; files-child \([0-9]+\) waits for the lock of /tmp/files.lock, held by files" why.txt
+if [ "$(grep -c '^stuck for good' why.txt)" = 5 ]; then ok "five, and nothing else in the machine is said to be stuck"; else bad "$(wc -l < why.txt) are said to be stuck"; fi ;;
 diff)
 echo "--- two points of one machine: who wrote what in between"
 m=$(make diff $debian --memory 512M -- sleep infinity); answers

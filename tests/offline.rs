@@ -23,7 +23,12 @@ fn the_kernel_is_found_in_the_memory_alone() {
 #[test]
 fn a_deadlock_is_named_with_the_locks_and_who_holds_them() {
     let why = cold_read(&["why", &pid("/tmp/shop"), "--stack"]);
-    assert!(why.contains("deadlock: pay") && why.contains("waits for audit") && why.contains("and back"), "{why}");
+    assert!(why.contains("stuck for good: pay (") && why.contains("held by audit (") && why.contains("and the last for the first"), "{why}");
+    let main = why.lines().find(|line| line.contains(" shop ")).expect("the main thread");
+    assert!(main.contains("waits in futex for pay (") && main.ends_with(" to end"), "{main}");
+    assert_eq!(why.matches("stuck for good").count(), 1, "one ring is one piece of news, and who waits behind it is not of it");
+    let whole = cold_read(&["why"]);
+    assert!(why.contains(whole.trim_end()) && whole.lines().count() == 1, "without a process it is found in the whole machine: {whole}");
     assert!(why.contains("was running, on processor") && why.contains("futex_do_wait+"), "{why}");
 }
 
