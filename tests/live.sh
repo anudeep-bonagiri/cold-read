@@ -6,7 +6,8 @@
 set -euo pipefail
 bin=$(realpath "$1"); here=$(cd "$(dirname "$0")" && pwd); shift
 if [ "${1:-}" != --one ]; then
-  parts=${*:-calls shop dead diff grown}; logs=$(mktemp -d)
+  # machines made from a point take a virtual Mac down with them (macOS 27, nested virtualization), so forks is for others
+  parts=${*:-calls shop dead diff grown $([ "$(uname -m)" = x86_64 ] && echo forks)}; logs=$(mktemp -d)
   for old in $(vx machine list --json | jq -r '.machines[] | select(.name | startswith("cold-read-")) | .id'); do vx machine stop "$old" >/dev/null 2>&1 || true; vx machine remove "$old" >/dev/null 2>&1 || true; done
   [ -n "$(vx network list --json | jq -r '.networks[0].id // empty')" ] || vx network create --name lab --json >/dev/null
   gcc -O1 -g -static -o "$logs/shop" "$here/shop.c" -lpthread 2>/dev/null; gcc -O1 -g -static -o "$logs/ledger" "$here/ledger.c"; gcc -O1 -shared -fPIC -o "$logs/hide.so" "$here/hide.c" -ldl
@@ -141,4 +142,15 @@ read_it recover "$pid" -o program > recover.txt; mine program; if cmp -s program
 read_it core "$pid" -o ledger.core >/dev/null; mine ledger.core
 gdb -nx -batch -ex "file $built/ledger" -ex "core-file ledger.core" -ex "bt" -ex "print account" > gdb.txt 2>&1 || true
 has "gdb reads its memory" "account 7: balance" gdb.txt; has "gdb: where it waits" "in main .*ledger.c" gdb.txt ;;
+forks)
+echo "--- two forks of one point: what one did and the other did not"
+m=$(make forks $debian --memory 512M -- sleep infinity); answers; from=$(freeze "$m"); disk=$(vx point get "$from" --json | jq -r '.disks[0].disk')
+fork() { local d; d=$(again vx disk copy "$disk" --json); again vx machine create "$d" --point "$from" --name "cold-read-$1" --net "eth0=$net" --wait --json; }
+one=$(fork fork-one); two=$(fork fork-two)
+m=$one; answers; inside 'head -c 3M /dev/urandom > /tmp/only-in-one'; m=$two; answers; inside 'head -c 7M /dev/urandom > /tmp/only-in-two'
+a=$(freeze "$one"); p=$(freeze "$two"); sudo "$bin" diff "$a" "$p" > diff.txt
+has "what the second wrote is told" "^ +7168 +7168 +file +/tmp/only-in-two" diff.txt
+hasnt "what the first wrote is not said to be the second's" "only-in-one" diff.txt
+total=$(sed -n 's/.*: \([0-9]*\) KiB written.*/\1/p' diff.txt); if [ "$total" -lt 102400 ]; then ok "of 512 MiB, $total KiB were looked at: what both have from the point was not"; else bad "$total KiB"; fi
+sudo "$bin" diff "$from" "$a" > diff.txt; has "and the first against the point they both came from" "^ +3072 +3072 +file +/tmp/only-in-one" diff.txt ;;
 esac
