@@ -9,7 +9,7 @@ jobs:
       - run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet > /dev/null 2>&1 & sudo chmod 666 /dev/kvm
       - run: (sudo apt-get update -qq; sudo apt-get install -y -qq gdb jq python3-drgn asciinema) > /dev/null
       - run: cargo build --release; sudo cp target/release/cold-read /usr/local/bin/
-      - run: scripts/cluster.sh
+      - run: until [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -ge 24 ]; do sleep 2; done; scripts/cluster.sh
       - run: . ~/virtax-one/env; mkdir -p ~/demo; vx network create --name lab --json > /dev/null; demo/debian.sh & demo/prepare.sh; wait
       - run: . ~/virtax-one/env; demo/record.sh hang diff dead liar debian
         env: {TERM: xterm-256color, LANG: C.UTF-8}

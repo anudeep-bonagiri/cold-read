@@ -17,7 +17,7 @@ jobs:
       - run: cargo build --release
       # Docker on this runner lets nothing through that is not its own, and some of the bugs come with a package
       - run: sudo systemctl stop docker docker.socket || true; sudo iptables -P FORWARD ACCEPT; sudo iptables -F FORWARD || true
-      - run: scripts/cluster.sh
+      - run: until [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -ge 24 ]; do sleep 2; done; scripts/cluster.sh
       - run: . ~/virtax-one/env; bench/run.sh target/release/cold-read out ${{ matrix.name }}; cat out/*/cold.txt
       - uses: actions/upload-artifact@v4
         if: always()
