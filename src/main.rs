@@ -2,7 +2,9 @@ mod btf;
 mod core;
 mod kernel;
 mod memory;
+mod point;
 mod process;
+mod wire;
 
 use std::path::PathBuf;
 
@@ -30,6 +32,9 @@ struct Cli {
 
 #[derive(Args)]
 struct Of {
+    /// A point, by its id
+    #[arg(long, global = true)]
+    point: Option<String>,
     /// A machine on this worker: its newest point
     #[arg(long, global = true)]
     machine: Option<String>,
@@ -43,6 +48,8 @@ struct Of {
 
 #[derive(Subcommand)]
 enum Command {
+    /// The cluster's points
+    Points,
     /// What kernel it is, and how it was found
     Kernel,
     /// Its processes
@@ -73,10 +80,15 @@ fn layers(machine: &str) -> Result<Vec<String>> {
 }
 
 fn open(of: &Of) -> Result<Kernel> {
-    let memory = match (&of.file, &of.machine) {
-        (Some(file), _) => Memory::of_file(file)?,
-        (None, Some(machine)) => Memory::of_layers(&layers(machine)?)?,
-        (None, None) => anyhow::bail!("say what to read: --machine ID or --file PATH"),
+    let memory = match (&of.file, &of.point, &of.machine) {
+        (Some(file), ..) => Memory::of_file(file)?,
+        (_, Some(point), _) => {
+            let point = point::Record::open()?.point(point)?;
+            eprintln!("state: {:?} bytes, machine {}", point.state.as_ref().map(Vec::len), point.machine);
+            Memory::of_layers(&point.layers)?
+        }
+        (.., Some(machine)) => Memory::of_layers(&layers(machine)?)?,
+        _ => anyhow::bail!("say what to read: --point ID, --machine ID or --file PATH"),
     };
     Kernel::find(memory, |release, arch| match &of.types {
         Some(path) => Btf::parse(&std::fs::read(path)?),
@@ -90,9 +102,16 @@ fn open(of: &Of) -> Result<Kernel> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let started = std::time::Instant::now();
+    if let Command::Points = cli.command {
+        for point in point::Record::open()?.points()? {
+            println!("{}  of {}, {} layers of memory", point.id, point.machine, point.layers.len());
+        }
+        return Ok(());
+    }
     let kernel = open(&cli.of)?;
     let one = |pid: u32| -> Result<process::Task> { kernel.processes()?.into_iter().find(|t| t.pid == pid).with_context(|| format!("no process {pid}")) };
     match cli.command {
+        Command::Points => unreachable!(),
         Command::Kernel => {
             println!("Linux {} on {:?}, {} symbols, {} levels of page tables", kernel.release, kernel.arch, kernel.symbols(), kernel.levels);
             println!("read {} KiB of {} MiB in {:?}", kernel.memory.read_from_layers.get() >> 10, kernel.memory.size() >> 20, started.elapsed());
