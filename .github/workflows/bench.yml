@@ -1,0 +1,19 @@
+name: real bugs
+on: {workflow_dispatch: {}, push: {branches: [bench]}}
+jobs:
+  bug:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [frozen-under-loop, glibc-atfork, lightgbm-fork, mariadb-audit, memcached-watchers, openssh-persist, python-http-server, python-logging-fork, python-pool-dead-worker, python-pool-many-tasks, python-session-leak, python-sqlite-close, python-ssl-send, sshfs-itself]
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet; sudo chmod 666 /dev/kvm
+      - run: cargo build --release
+      - run: scripts/cluster.sh
+      - run: . ~/virtax-one/env; bench/run.sh target/release/cold-read out ${{ matrix.name }}; cat out/*/cold.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "bug-${{ matrix.name }}", path: out}
