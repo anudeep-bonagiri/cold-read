@@ -3,22 +3,40 @@
 //! A thread that was on a processor then has its registers nowhere in memory: what its kernel stack says is from the
 //! last time it entered the kernel, which for a program that only counts may be long before.
 
+use anyhow::{Context, Result, ensure};
+
 use crate::core::Registers;
 use crate::kernel::Arch;
 use crate::wire;
 
-/// worker/vmm/proto/virtax/vmm/saved.proto: State { processors = 4 }
-pub fn registers(state: &[u8], processor: usize, arch: Arch) -> Option<Registers> {
-    let held = wire::all(state, 4).nth(processor)?;
+/// What is behind the words a state begins with (worker/vmm/src/saved.rs): a State of saved.proto. One without
+/// processors is not one, and is refused here, where it would otherwise say nothing about anything for ever after.
+pub fn opened(raw: &[u8]) -> Result<Vec<u8>> {
+    let rest = raw.strip_prefix(b"virtax-s").context("this is not the state of a machine")?;
+    let (version, state) = rest.split_first_chunk().context("the state of the machine is cut short")?;
+    ensure!(u32::from_le_bytes(*version) == 1, "the state of the machine is of version {}, and this knows 1", u32::from_le_bytes(*version));
+    ensure!(processors(state) > 0, "the state of the machine has no processors");
+    Ok(state.to_vec())
+}
+
+pub fn processors(state: &[u8]) -> usize {
+    wire::all(state, 4).count()
+}
+
+/// worker/vmm/proto/virtax/vmm/saved.proto: State { processors = 4 }. None for a processor that was in the kernel:
+/// the registers of its program are on the kernel stack.
+pub fn registers(state: &[u8], processor: usize, arch: Arch) -> Result<Option<Registers>> {
+    let held = wire::all(state, 4).nth(processor).with_context(|| format!("nothing was saved of processor {processor}"))?;
     match arch {
         Arch::Arm64 => arm64(held),
         Arch::X86_64 => x86_64(held),
     }
+    .with_context(|| format!("what was saved of processor {processor} is not whole"))
 }
 
 /// Processor { registers = 12: Register { id = 1, value = 2 } }, by the numbers KVM gives them
 /// (Documentation/virt/kvm/api.rst): the core ones by where they are in struct kvm_regs, in steps of 4 bytes.
-fn arm64(held: &[u8]) -> Option<Registers> {
+fn arm64(held: &[u8]) -> Option<Option<Registers>> {
     const CORE: u64 = 0x6000_0000_0010_0000;
     const U64: u64 = 0x0030_0000_0000_0000;
     const U128: u64 = 0x0040_0000_0000_0000;
@@ -28,7 +46,7 @@ fn arm64(held: &[u8]) -> Option<Registers> {
     let word = |id: u64| find(id).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
     let general: Vec<u64> = (0..34).map(|i| word(CORE | U64 | i * 2)).collect::<Option<_>>()?;
     if general[33] & 0xf != 0 {
-        return None; // it was in the kernel: its program's registers are on the kernel stack after all
+        return Some(None);
     }
     const FLOATING: u64 = 336 / 4;
     let mut floating = Vec::with_capacity(528);
@@ -39,11 +57,11 @@ fn arm64(held: &[u8]) -> Option<Registers> {
         floating.extend(find(CORE | U32 | FLOATING + 128 + i).unwrap_or(&[0; 4]));
     }
     floating.resize(528, 0);
-    Some(Registers { first: general[0], general, call: -1, floating: Some(floating), thread_pointer: word(TPIDR_EL0).unwrap_or(0) })
+    Some(Some(Registers { first: general[0], general, call: -1, floating: Some(floating), thread_pointer: word(TPIDR_EL0)? }))
 }
 
 /// Processor { regs = 3: struct kvm_regs, sregs = 4: struct kvm_sregs, xsave = 5 }
-fn x86_64(held: &[u8]) -> Option<Registers> {
+fn x86_64(held: &[u8]) -> Option<Option<Registers>> {
     let word = |raw: &[u8], at: usize| raw.get(at..at + 8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
     let regs: Vec<u64> = (0..18).map(|i| word(wire::bytes(held, 3), i * 8)).collect::<Option<_>>()?;
     let sregs = wire::bytes(held, 4);
@@ -51,12 +69,12 @@ fn x86_64(held: &[u8]) -> Option<Registers> {
     let segment = |i: usize| Some((word(sregs, i * 24)?, u64::from(u16::from_le_bytes(sregs.get(i * 24 + 12..i * 24 + 14)?.try_into().ok()?))));
     let (cs, ds, es, fs, gs, ss) = (segment(0)?, segment(1)?, segment(2)?, segment(3)?, segment(4)?, segment(5)?);
     if cs.1 & 3 != 3 {
-        return None;
+        return Some(None);
     }
     let [ax, bx, cx, dx, si, di, sp, bp, r8, r9, r10, r11, r12, r13, r14, r15, ip, flags] = regs[..].try_into().ok()?;
     let general = vec![r15, r14, r13, r12, bp, bx, r11, r10, r9, r8, ax, cx, dx, si, di, u64::MAX, ip, cs.1, flags, sp, ss.1, fs.0, gs.0, ds.1, es.1, fs.1, gs.1];
     let floating = wire::bytes(held, 5).get(..512).map(<[u8]>::to_vec);
-    Some(Registers { first: di, general, call: -1, floating, thread_pointer: fs.0 })
+    Some(Some(Registers { first: di, general, call: -1, floating, thread_pointer: fs.0 }))
 }
 
 /// Where each processor's page tables were, for the kernel's half of the addresses. arm64: TTBR1_EL1, and what it was

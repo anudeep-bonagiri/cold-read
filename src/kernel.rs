@@ -155,7 +155,7 @@ impl Kernel {
         if let Some(state) = &self.state {
             let roots = crate::processor::tables(state, self.arch);
             let agrees = roots.iter().any(|root| *root == self.tables || self.translate(*root, tables) == Some(self.tables));
-            ensure!(roots.is_empty() || agrees, "what says it is the kernel is not where the processors' own page tables lead");
+            ensure!(agrees, "what says it is the kernel is not where the processors' own page tables lead");
         }
         self.read_symbols().context("cannot read the kernel's symbol table")?;
         let back = self.u64(self.symbol("vmcoreinfo_data")?).ok().and_then(|to| self.translate(self.tables, to)).and_then(|to| self.memory.offset_of(to));

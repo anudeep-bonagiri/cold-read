@@ -44,7 +44,7 @@ for _ in $(seq 60); do [ "$(inside 'cat /proc/1/task/*/wchan' | grep -o futex | 
 inside 'cat /proc/1/maps' > maps.inside; inside 'for f in /proc/1/fd/*; do echo "$(basename $f)"; done | sort -n' > files.inside
 inside 'for t in /proc/1/task/*; do echo "$(basename $t) $(cut -d" " -f1 $t/syscall) $(cat $t/wchan)"; done | sort -n' > calls.inside
 p=$(freeze "$m")
-read_it kernel
+read_it kernel | tee kernel.txt; has "found by the processors' own page tables" "page tables its 2 processors were using" kernel.txt
 pid=$(read_it ps | awk '$2 == 1 && /python3/ {print $1}')
 norm() { awk '{print $1, $2, $3, ($6 ~ /^\// ? $6 : ($4 ~ /^\// ? $4 : ""))}' | sed 's/ *$//' | grep -v 'vvar\|vdso\|vsyscall\|ffffffffff600000'; }
 norm < maps.inside > a; read_it maps "$pid" | norm > b; same "memory areas" a b
@@ -75,6 +75,12 @@ read_it core "$shop" -o shop.core >/dev/null; mine shop.core
 gdb -nx -batch -ex "file shop" -ex "core-file shop.core" -ex "thread apply all bt" > gdb.txt 2>&1 || true
 has "gdb: pay waits at its line" "in pay .*shop.c:[0-9]+" gdb.txt; has "gdb: audit waits at its line" "in audit .*shop.c:[0-9]+" gdb.txt
 has "gdb: spin was counting, from its processor's registers" "^#0 .*count_forever.*shop.c:[0-9]+" gdb.txt
+# it counts in a register. Without the state of the processors, the last to be known of it is from when the kernel's
+# clock last stopped it; with it, it is how far it was when the machine was frozen
+read_it copy -o whole.mem >/dev/null; mine whole.mem; python3 "$here/without_state.py" whole.mem bare.mem
+counted() { "$bin" --file "$1" core "$shop" -o "$1.core" >/dev/null; gdb -nx -batch -ex "file shop" -ex "core-file $1.core" -ex 'thread apply all printf "%s %ld\n", "at", $'"$([ "$arch" = arm64 ] && echo x19 || echo rbx)" 2>/dev/null | grep -A3 "count_forever\|^Thread" | awk '/^at/ {print $2}' | sort -n | tail -1; }
+new=$(counted whole.mem); old=$(counted bare.mem)
+if [ "$new" -gt "$old" ] && [ "$old" -gt 0 ]; then ok "gdb: it had counted to $new, and $((new - old)) of that is only in the saved processor"; else bad "it had counted to $new and to $old"; fi
 if [ "$(grep -c '^Thread' gdb.txt)" = 4 ]; then ok "gdb: four threads"; else bad "gdb: $(grep -c '^Thread' gdb.txt) threads"; fi
 echo "machine=$m point=$p pid=$shop work=$work" > ~/virtax-one/test
 
@@ -119,16 +125,15 @@ echo "--- a machine that was given more memory while it ran, and a program on ov
 m=$(make grown $debian --memory 512M --most-memory 2G -- sleep infinity); answers
 vx machine fs write "$m" /tmp/ledger --input "$built/ledger" --mode 755 >/dev/null
 vx machine resize "$m" --memory 2G >/dev/null; for _ in $(seq 30); do [ "$(inside "awk '/MemTotal/ {print int(\$2 / 1024)}' /proc/meminfo")" -gt 1500 ] && break; sleep 0.5; done
-# first fill what it had, so that the program is in what it was given
+# what a program writes goes to memory that was given later first (ZONE_MOVABLE), so this one is in it
 cat > run.sh <<'RUN'
-mkdir -p /big /ov; mount -t tmpfs -o size=1200M t /big; head -c 900M /dev/zero | tr '\0' x > /big/x
-mount -t tmpfs t /ov; mkdir /ov/low /ov/up /ov/work /ov/all; cp /tmp/ledger /ov/low/
+mkdir -p /ov; mount -t tmpfs t /ov; mkdir /ov/low /ov/up /ov/work /ov/all; cp /tmp/ledger /ov/low/
 mount -t overlay o -o lowerdir=/ov/low,upperdir=/ov/up,workdir=/ov/work /ov/all; exec /ov/all/ledger
 RUN
 vx machine fs write "$m" /tmp/run.sh --input run.sh --mode 755 >/dev/null
 (timeout 100 vx machine exec "$m" -- sh /tmp/run.sh >/dev/null 2>&1 || true) &
 until_inside 'test -e /tmp/ready'
-p=$(freeze "$m"); read_it kernel | tee kernel.txt; has "all of its memory" " of 2048 MiB" kernel.txt
+p=$(freeze "$m"); read_it kernel | tee kernel.txt; has "all of its memory" " of 2048 MiB" kernel.txt; echo "machine=$m point=$p" > ~/virtax-one/grown
 pid=$(read_it ps | awk '$7 == "/ov/all/ledger" {print $1}')
 if [ -n "$pid" ]; then ok "a program that was started in the memory it was given"; else bad "no ledger in the list"; fi
 read_it maps "$pid" > maps.txt; has "its program by the path it has on overlayfs" " /ov/all/ledger$" maps.txt

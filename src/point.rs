@@ -182,7 +182,7 @@ impl Record {
     }
 
     fn state(&self, id: &str) -> Result<Option<Vec<u8>>> {
-        Ok(Some(self.stream(3, id)?.state()?))
+        Ok(Some(crate::processor::opened(&self.stream(3, id)?.state()?)?))
     }
 }
 

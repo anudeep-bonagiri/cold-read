@@ -261,13 +261,21 @@ fn main() -> Result<()> {
         Command::Points | Command::Diff { .. } => unreachable!(),
         Command::Kernel => {
             println!("Linux {} on {:?}, {} symbols, {} levels of page tables", kernel.release, kernel.arch, kernel.symbols(), kernel.levels);
+            match &kernel.state {
+                Some(state) => println!("found by the page tables its {} processors were using, which virtax saved and nothing in the machine can reach", processor::processors(state)),
+                None => println!("found by what the memory says of itself: there is no state of its processors to hold it against"),
+            }
             println!("read {} KiB of {} MiB in {:?}", kernel.memory.read_from_layers.get() >> 10, kernel.memory.size() >> 20, started.elapsed());
         }
         Command::Ps { threads } => {
             println!("{:>6} {:>6} {:>6} {:>5} S {:<16} COMMAND", "PID", "INSIDE", "PARENT", "UID", "NAME");
             for task in kernel.processes()? {
-                let command = kernel.command(&task).unwrap_or_default().join(" ");
-                let command = if command.is_empty() { format!("[{}]", task.name) } else { command.chars().take(100).collect() };
+                // a thread of the kernel has none, and a program may have none left
+                let command = match kernel.command(&task) {
+                    Ok(words) if words.is_empty() => format!("[{}]", task.name),
+                    Ok(words) => words.join(" ").chars().take(100).collect(),
+                    Err(error) => format!("[{}], and its command line cannot be read: {error:#}", task.name),
+                };
                 println!("{:>6} {:>6} {:>6} {:>5} {} {:<16} {}", task.pid, task.inside, task.parent, task.uid, task.state, task.name, command);
                 if threads {
                     for thread in kernel.threads(&task)?.iter().filter(|t| t.pid != task.pid) {
@@ -295,6 +303,8 @@ fn main() -> Result<()> {
             for one in &waiting {
                 let what = match (&one.processor, &one.call) {
                     (Some(cpu), _) => format!("was running, on processor {cpu}"),
+                    // on its way back to its program, or stopped in the middle of it
+                    (None, _) if one.thread.state == 'R' => "is ready to run, and has no processor".into(),
                     (None, Some(call)) => format!("waits in {call}"),
                     (None, None) => "waits, interrupted while it ran".into(),
                 };

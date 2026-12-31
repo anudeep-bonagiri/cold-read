@@ -12,7 +12,6 @@
 #include <unistd.h>
 
 static pthread_mutex_t accounts = PTHREAD_MUTEX_INITIALIZER, ledger = PTHREAD_MUTEX_INITIALIZER;
-static volatile unsigned long turns;
 
 static void *pay(void *_) {
 	pthread_mutex_lock(&accounts);
@@ -29,8 +28,12 @@ static void *audit(void *_) {
 }
 
 __attribute__((noinline)) static void count_forever(void) {
-	for (;;)
-		turns++;
+	// in a register, so that how far it came is nowhere in the machine's memory
+#ifdef __aarch64__
+	__asm__ volatile("mov x19, #0\n1: add x19, x19, #1\n b 1b" ::: "x19");
+#else
+	__asm__ volatile("xor %%rbx, %%rbx\n1: inc %%rbx\n jmp 1b" ::: "rbx");
+#endif
 }
 
 static void *spin(void *_) {

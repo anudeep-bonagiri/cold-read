@@ -36,7 +36,7 @@ impl Kernel {
     /// Where the kernel put a thread's registers when it came in from its program: the top of its kernel stack.
     pub fn registers(&self, thread: &Task) -> Result<Registers> {
         if let (Some(state), Some(processor)) = (&self.state, self.on_processor(thread)?) {
-            if let Some(held) = crate::processor::registers(state, processor, self.arch) {
+            if let Some(held) = crate::processor::registers(state, processor, self.arch)? {
                 return Ok(held);
             }
         }
