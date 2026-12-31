@@ -1,0 +1,18 @@
+name: spike
+on: {workflow_dispatch: {}, push: {branches: [spike]}}
+jobs:
+  look:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          uname -rm; ls -la /dev/kvm; nproc; free -g | sed -n 2p; df -h / | tail -1
+          sudo chmod 666 /dev/kvm
+      - run: scripts/cluster.sh
+      - name: what a point leaves on the worker
+        run: |
+          . ~/virtax-one/env
+          vx machine create --help | head -60; vx point --help | head -40; vx image --help | head -30
+          ls -la /dev/virtax* || true; sudo ls -la /var/lib/virtax /etc/virtax || true
+          systemctl list-units 'virtax*' --no-pager || true

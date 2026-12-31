@@ -1,0 +1,9 @@
+target/
+node_modules/
+.env*
+.DS_Store
+shots/
+briefs/
+CLAUDE.md
+docs/DECISIONS.md
+docs/ASKED.md
