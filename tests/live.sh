@@ -22,6 +22,8 @@ echo "--- a server in Python that has stopped working, and says nothing"
 boot=$(image docker.io/library/python:3.13-slim)
 m=$(vx machine create "$boot" --name cold-read-1 --cpus 2 --memory 512M --net "eth0=$net" --wait --json -- python3 -c "$(cat "$here/stuck.py")" 2>/dev/null | jq -r .id)
 inside() { vx machine exec "$m" -- sh -c "$1"; }
+answers() { for _ in $(seq 60); do vx machine exec "$m" -- true >/dev/null 2>&1 && return; sleep 1; done; echo "machine $m never answers" >&2; exit 1; }
+answers
 for _ in $(seq 60); do [ "$(inside 'cat /proc/1/task/*/wchan' | grep -o futex | wc -l)" -ge 2 ] && break; sleep 1; done
 inside 'cat /proc/1/maps' > maps.inside; inside 'for f in /proc/1/fd/*; do echo "$(basename $f)"; done | sort -n' > files.inside
 inside 'for t in /proc/1/task/*; do echo "$(basename $t) $(cut -d" " -f1 $t/syscall) $(cat $t/wchan)"; done | sort -n' > calls.inside
@@ -39,6 +41,7 @@ echo "--- a program with a deadlock, one that spins, and one that hides"
 gcc -O1 -g -static -o shop "$here/shop.c" -lpthread 2>/dev/null; gcc -O1 -shared -fPIC -o hide.so "$here/hide.c" -ldl
 boot=$(image docker.io/library/debian:13-slim)
 m=$(vx machine create "$boot" --name cold-read-2 --cpus 2 --memory 512M --net "eth0=$net" --wait --json -- sleep infinity 2>/dev/null | jq -r .id)
+answers
 for f in /tmp/shop=shop /tmp/helper=shop /usr/lib/hide.so=hide.so; do vx machine fs write "$m" "${f%=*}" --input "${f#*=}" --mode 755 >/dev/null; done
 (timeout 60 vx machine exec "$m" -- /tmp/shop /tmp/helper >/dev/null 2>&1 || true) &
 sleep 4; inside 'echo /usr/lib/hide.so > /etc/ld.so.preload'
@@ -58,11 +61,12 @@ gdb -nx -batch -ex "file shop" -ex "core-file shop.core" -ex "thread apply all b
 has "gdb: pay waits at its line" "in pay .*shop.c:[0-9]+" gdb.txt; has "gdb: audit waits at its line" "in audit .*shop.c:[0-9]+" gdb.txt
 has "gdb: spin was counting, from its processor's registers" "^#0 .*count_forever.*shop.c:[0-9]+" gdb.txt
 if [ "$(grep -c '^Thread' gdb.txt)" = 4 ]; then ok "gdb: four threads"; else bad "gdb: $(grep -c '^Thread' gdb.txt) threads"; fi
-echo "machine=$m point=$p pid=$shop work=$work" > ~/virtax-one/test
+echo "machine=$m point=$p pid=$shop work=$work" > ~/virtax-one/test; point=$p
 
 echo "--- a machine whose kernel is dead"
 boot=$(image docker.io/library/debian:13-slim)
 m=$(vx machine create "$boot" --name cold-read-3 --cpus 2 --memory 512M --net "eth0=$net" --wait --json -- sleep infinity 2>/dev/null | jq -r .id)
+answers
 # a guest of virtax starts again at once after a panic, and what happened is gone; told not to, it stays to be read
 timeout 8 vx machine exec "$m" -- sh -c 'echo 0 > /proc/sys/kernel/panic; echo c > /proc/sysrq-trigger' >/dev/null 2>&1 || true
 timeout 20 vx machine exec "$m" -- true > exec.txt 2>&1 || true; has "no command runs in it any more" "does not answer" exec.txt
@@ -70,5 +74,11 @@ has "and virtax still says that it runs" "Phase: running" <(vx machine get "$m")
 p=$(freeze "$m"); read_it dmesg > dmesg.txt
 has "its log has the panic" "Kernel panic - not syncing: sysrq triggered crash" dmesg.txt; has "and who caused it" "Comm: sh" dmesg.txt
 read_it ps > ps.txt; has "its processes are still listed" "sleep infinity" ps.txt
+
+echo "--- a point whose machine is gone: its memory is only in the pool"
+p=$point; before=$(read_it ps --threads); layer=$(sudo jq -r --arg m "$(read_it points | awk -v p="$p" '$1 == p {print $3}' | tr -d ,)" '.[$m].regions[0].under[0]' /var/lib/virtax/worker/held.json)
 for old in $(vx machine list --json | jq -r '.machines[] | select(.name | startswith("cold-read-")) | .id'); do vx machine stop "$old" >/dev/null 2>&1 || true; vx machine remove "$old" >/dev/null 2>&1 || true; done
+for _ in $(seq 30); do sudo grep -q "$layer" /var/lib/virtax/worker/held.json || break; sleep 1; done; sleep 2
+if [ "$before" = "$(read_it ps --threads)" ]; then ok "the same processes are read from it"; else bad "the same processes"; fi
+read_it why "$shop" > why.txt; has "and the same deadlock" "deadlock: " why.txt
 echo "$fails failed"; exit "$fails"

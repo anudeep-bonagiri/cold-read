@@ -84,16 +84,18 @@ struct Layer {
 }
 
 impl Layer {
-    fn new(bytes: Bytes, mut runs: Vec<Run>, size: u64) -> Self {
-        let mut starts = Vec::with_capacity(runs.len());
+    /// `runs` in the order their bytes are in, which need not be the order of their addresses.
+    fn new(bytes: Bytes, runs: Vec<Run>, size: u64) -> Self {
         let mut start = 0;
-        if matches!(bytes, Bytes::Module(_)) {
-            runs.sort_by_key(|run| run.from);
-        }
-        for run in &runs {
-            starts.push(start);
-            start += run.size;
-        }
+        let mut placed: Vec<(Run, u64)> = runs
+            .into_iter()
+            .map(|run| {
+                start += run.size;
+                (run, start - run.size)
+            })
+            .collect();
+        placed.sort_by_key(|(run, _)| run.from);
+        let (runs, starts) = placed.into_iter().unzip();
         Self { bytes, runs, starts, size }
     }
 
@@ -338,5 +340,35 @@ impl Memory {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layer(runs: &[(u64, u64, u8)], size: u64) -> Layer {
+        let bytes = runs.iter().flat_map(|(_, pages, value)| vec![*value; (pages * PAGE) as usize]).collect();
+        Layer::new(Bytes::Here(bytes), runs.iter().map(|(from, pages, _)| Run { from: from * PAGE, size: pages * PAGE }).collect(), size * PAGE)
+    }
+
+    fn first_bytes(memory: &Memory) -> Vec<u8> {
+        let mut all = vec![0; memory.size() as usize];
+        memory.read_offset(0, &mut all).expect("read");
+        all.chunks(PAGE as usize).map(|page| page[0]).collect()
+    }
+
+    #[test]
+    fn runs_that_are_kept_out_of_order_are_read_in_place() {
+        let memory = Memory::new(Source::Layers(vec![layer(&[(4, 1, 4), (0, 2, 1), (3, 1, 3)], 6)]), 6 * PAGE);
+        assert_eq!(first_bytes(&memory), [1, 1, 0, 3, 4, 0]);
+    }
+
+    #[test]
+    fn the_highest_layer_that_has_a_page_is_the_one_read() {
+        let (top, middle, bottom) = (layer(&[(1, 1, 9)], 5), layer(&[(0, 3, 5)], 5), layer(&[(0, 5, 1)], 5));
+        let memory = Memory::new(Source::Layers(vec![top, middle, bottom]), 5 * PAGE);
+        assert_eq!(first_bytes(&memory), [5, 9, 5, 1, 1]);
+        assert_eq!(memory.held(), [(0, 5 * PAGE)]);
     }
 }

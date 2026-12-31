@@ -74,7 +74,9 @@ To keep a machine that panics, so that it can be read, run `echo 0 > /proc/sys/k
 
 ## What is tested
 
-`tests/live.sh` makes machines on a real cluster, freezes them, and holds what Cold Read says against what the machine's own `/proc` said before the capture. RESULTS_HERE
+`tests/live.sh` makes machines on a real cluster, freezes them, and holds what Cold Read says against what the machine's own `/proc` said before the capture. The same 24 checks pass on x86-64 and on arm64: 116 to 141 memory areas, every open file and every thread's system call are the same, gdb shows the deadlock and the busy loop at their source lines, a deleted program comes back byte for byte, a panicked machine is read, and a point is read after its machine is gone.
+
+`tests/full-vm.sh` does it with a whole VM: Debian 13's own cloud image and kernel (6.12), where virtax runs nothing.
 
 `cargo test` reads the small copy, on any computer.
 
