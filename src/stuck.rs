@@ -62,6 +62,8 @@ pub struct Everybody {
     sockets: HashMap<u64, Vec<u32>>,
     /// TCP connections by their two ends: address and port here, address and port there.
     connections: HashMap<[u64; 4], u64>,
+    /// Those that serve a file system to the kernel (FUSE).
+    servers: Vec<u32>,
 }
 
 fn list(of: &[String]) -> String {
@@ -99,7 +101,7 @@ impl Everybody {
 
 impl Kernel {
     pub fn everybody(&self) -> Result<Everybody> {
-        let mut every = Everybody { all: Vec::new(), pipes: HashMap::new(), sockets: HashMap::new(), connections: HashMap::new() };
+        let mut every = Everybody { all: Vec::new(), pipes: HashMap::new(), sockets: HashMap::new(), connections: HashMap::new(), servers: Vec::new() };
         for process in self.processes()? {
             for (_, file) in self.descriptors(&process).unwrap_or_default() {
                 // one broken file is not a reason to know nothing of the rest
@@ -117,6 +119,12 @@ impl Kernel {
             0x1000 => {
                 let (pipe, mode) = (self.get(inode, "inode", "i_pipe")?, self.get(file, "file", "f_mode")?);
                 every.pipes.entry(pipe).or_default().push(Holder { process: process.pid, reads: mode & 1 != 0, writes: mode & 2 != 0 });
+            }
+            // a device
+            0x2000 => {
+                if self.name_of(self.get(file, "file", "f_op")?).is_some_and(|(name, into)| name == "fuse_dev_operations" && into == 0) && every.servers.last() != Some(&process.pid) {
+                    every.servers.push(process.pid);
+                }
             }
             0xc000 => {
                 let sock = self.get(self.get(file, "file", "private_data")?, "socket", "sk")?;
@@ -168,7 +176,15 @@ impl Kernel {
             "flock" => self.file_lock(every, process, words[0], "flc_flock")?,
             "fcntl" if words[1] == 7 || words[1] == 38 => self.file_lock(every, process, words[0], "flc_posix")?,
             _ => None,
-        })
+        }
+        .or_else(|| self.served(every, process, thread)))
+    }
+
+    /// Any call that has to do with a file can end up waiting for the program that serves its file system.
+    fn served(&self, every: &Everybody, process: &Task, thread: &Task) -> Option<Wait> {
+        let stack = self.kernel_stack(thread).ok()?;
+        let asks = stack.iter().any(|at| self.name_of(*at).is_some_and(|(name, _)| name == "request_wait_answer"));
+        (asks && !every.servers.is_empty()).then(|| every.one_of(process, &every.servers, "for a file system that a program serves".into(), "answer for"))
     }
 
     fn futex(&self, every: &Everybody, process: &Task, threads: &[Task], thread: &Task, [word, how, _, until]: [u64; 4]) -> Result<Wait> {
@@ -199,6 +215,13 @@ impl Kernel {
         let near = |t: &&Task| t.pid != thread.pid && self.registers(t).is_ok_and(|r| r.thread_pointer.abs_diff(word) < 4096);
         if let Some(ends) = threads.iter().filter(|_| how & PRIVATE == 0).find(near) {
             return Ok(Wait::new(format!("for {} ({}) to end", ends.name, ends.pid), For::Thread(ends.pid)));
+        }
+        // after a fork the child has one thread, however many its parent has, and waits for the others for ever: for a
+        // lock one of them held, or for the work they were to do
+        let alone = threads.iter().filter(|t| !matches!(t.state, 'Z' | 'X')).count() == 1;
+        if let Some((parent, others)) = every.process(process.parent).filter(|(parent, others)| how & PRIVATE != 0 && alone && others.len() > 1 && parent.name == process.name) {
+            let what = format!("on the word at {word:#x} for another thread, and it has no other: {} ({}), which it was forked from, has {}", parent.name, parent.pid, others.len());
+            return Ok(Wait::new(what, For::Nobody));
         }
         // one that is not shared with other processes is for the threads of this one to change
         let on = if how & PRIVATE != 0 { For::Processes(vec![process.pid]) } else { For::Unknown };
