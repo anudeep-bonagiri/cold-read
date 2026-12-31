@@ -8,7 +8,7 @@ bin=$(realpath "$1"); mkdir -p "$2"; results=$(realpath "$2"); here=$(cd "$(dirn
 arch=$(uname -m | sed 's/x86_64/x86-64/; s/aarch64/arm64/')
 net=$(vx network list --json | jq -r '.networks[0].id // empty'); [ -n "$net" ] || net=$(vx network create --name lab --json | jq -r .id)
 try() {
-  local name=$1 out=$2 title report image memory settle ask words expect lock='' tries=1 disk m p; . "$here/cases/$name/case"; mkdir -p "$out"
+  local name=$1 out=$2 title report image memory settle ask words expect dies='' tries=1 disk m p; . "$here/cases/$name/case"; mkdir -p "$out"
   disk=$(vx disk from-image "docker.io/$([[ $image == */* ]] || echo library/)$image" --architecture "$arch" --json | jq -r .id); vx disk wait "$disk" >/dev/null 2>&1
   m=$(vx machine create "$disk" --name "bug-$name" --cpus 2 --memory "$memory" --net "eth0=$net" --user root --wait --json -- sleep infinity 2>"$out/create.txt" | jq -r .id)
   for _ in $(seq 60); do vx machine exec "$m" -- true >/dev/null 2>&1 && break; sleep 1; done
@@ -26,7 +26,7 @@ try() {
   [ -z "$ask" ] || for pid in $(awk -v name="$ask" 'NR > 1 && $6 == name {print $1}' "$out/ps.txt" | head -20); do sudo "$bin" --point "$p" why "$pid"; done >> "$out/cold.txt" 2>&1
   sudo "$bin" --point "$p" dmesg > "$out/dmesg.txt" 2>&1; tail -40 "$out/dmesg.txt" >> "$out/cold.txt"
   grep -E "$words" "$out/cold.txt" | head -1 | cut -c1-400 > "$out/said"
-  if [ -s "$out/said" ]; then echo yes; elif grep -qE "no (hang|deadlock)" "$out/run.txt" || { [ -n "$ask" ] && ! awk -v name="$ask" '$6 == name && $5 != "Z"' "$out/ps.txt" | grep -q .; }; then echo "did not happen"; else echo no; fi > "$out/named"
+  if [ -s "$out/said" ]; then echo yes; elif grep -qE "no (hang|deadlock)" "$out/run.txt" || { [ -n "$dies" ] && [ "$(cat "$out/answers")" = yes ]; } || { [ -n "$ask" ] && ! awk -v name="$ask" '$6 == name && $5 != "Z"' "$out/ps.txt" | grep -q .; }; then echo "did not happen"; else echo no; fi > "$out/named"
   # the name of the lock, from the program's own symbols, to hold against the one in the report
   local at pid inside; at=$(grep -oE 'the lock at 0x[0-9a-f]+' "$out/said" | awk '{print $4}'); pid=$(awk -v name="$ask" '$6 == name && $5 != "Z" {print $1; exit}' "$out/ps.txt")
   if [ -n "$at" ] && [ -n "$pid" ]; then
@@ -36,7 +36,7 @@ try() {
   vx machine stop "$m" --force >/dev/null 2>&1; vx machine remove "$m" >/dev/null 2>&1
 }
 one() {
-  local name=$1 tries=1 expect title report image memory settle ask words i; . "$here/cases/$name/case"
+  local name=$1 tries=1 expect dies title report image memory settle ask words i; . "$here/cases/$name/case"
   for i in $(seq "$tries"); do
     try "$name" "$results/$name/$i"; echo "$name, try $i: $(cat "$results/$name/$i/named")  (expected: $expect)"; sed 's/^/    /' "$results/$name/$i/said"; [ ! -s "$results/$name/$i/lock" ] || echo "    the lock is $(cat "$results/$name/$i/lock")"
     # only what did not happen is tried again
