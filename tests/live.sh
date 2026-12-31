@@ -12,6 +12,7 @@ if [ "${1:-}" != --one ]; then
   clear() { for old in $(vx machine list --json | jq -r '.machines[] | select(.name | startswith("cold-read-")) | .id'); do (vx machine stop "$old" --force; vx machine remove "$old") >/dev/null 2>&1 & done; wait; }
   clear
   [ -n "$(vx network list --json | jq -r '.networks[0].id // empty')" ] || vx network create --name lab --json >/dev/null
+  gcc() { command gcc -ffile-prefix-map="$here"=tests -fdebug-compilation-dir=. "$@"; }
   gcc -O1 -g -static -o "$logs/shop" "$here/shop.c" -lpthread 2>/dev/null; gcc -O1 -g -static -o "$logs/ledger" "$here/ledger.c"; gcc -O1 -g -static -o "$logs/waits" "$here/waits.c" -lpthread; gcc -O1 -shared -fPIC -o "$logs/hide.so" "$here/hide.c" -ldl
   for part in $parts; do (built=$logs "$0" "$bin" --one "$part" > "$logs/$part.log" 2>&1 || echo "FAIL  $part stopped early" >> "$logs/$part.log") & done; wait; clear
   for part in $parts; do cat "$logs/$part.log"; done
