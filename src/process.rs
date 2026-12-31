@@ -40,7 +40,8 @@ pub struct Open {
 pub const READ: u64 = 1;
 pub const WRITE: u64 = 2;
 pub const EXEC: u64 = 4;
-pub const SHARED: u64 = 8;
+/// VM_MAYSHARE: a shared mapping that may not be written has no VM_SHARED, and is said to be shared all the same.
+pub const SHARED: u64 = 0x80;
 
 impl Kernel {
     /// Every process: the first thread of each.
@@ -85,17 +86,10 @@ impl Kernel {
         let parent = number("real_parent")?;
         let state = number("__state")? as u32;
         let exit = number("exit_state")? as u32;
-        // include/linux/sched.h, and fs/proc/array.c for the letters
-        let state = match (exit, state) {
-            (0x20, _) => 'Z',
-            (0x10, _) => 'X',
-            (_, 0) => 'R',
-            (_, s) if s & 0x402 == 0x402 => 'I',
-            (_, s) if s & 1 != 0 => 'S',
-            (_, s) if s & 2 != 0 => 'D',
-            (_, s) if s & 4 != 0 => 'T',
-            (_, s) if s & 8 != 0 => 't',
-            _ => '?',
+        // as fs/proc/array.c says it: the highest of the bits it reports (TASK_REPORT, 0x7f), and idle for its own case
+        let state = match state & 0x7f | exit {
+            2 if state & 0x402 == 0x402 => 'I',
+            bits => ['R', 'S', 'D', 'T', 't', 'X', 'Z', 'P'].get(32 - bits.leading_zeros() as usize).copied().unwrap_or('?'),
         };
         let tasks = number("thread_pid")?;
         let inside = if tasks == 0 {

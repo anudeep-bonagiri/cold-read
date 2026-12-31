@@ -1,4 +1,5 @@
 mod btf;
+mod core;
 mod kernel;
 mod memory;
 mod process;
@@ -51,6 +52,12 @@ enum Command {
     Maps { pid: u32 },
     /// A process's open files and sockets
     Files { pid: u32 },
+    /// Writes a core file of a process, for gdb and any other tool that reads one
+    Core {
+        pid: u32,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
 }
 
 fn layers(machine: &str) -> Result<Vec<String>> {
@@ -105,13 +112,19 @@ fn main() -> Result<()> {
             for area in kernel.areas(&one(pid)?)? {
                 let flag = |bit, letter| if area.flags & bit != 0 { letter } else { '-' };
                 let kind = if area.flags & process::SHARED != 0 { 's' } else { 'p' };
-                println!("{:012x}-{:012x} {}{}{}{kind} {:08x} {}", area.start, area.end, flag(process::READ, 'r'), flag(process::WRITE, 'w'), flag(process::EXEC, 'x'), area.offset, area.path.unwrap_or_default());
+                println!("{:012x}-{:012x} {}{}{}{kind} {:08x} {}", area.start, area.end, flag(process::READ, 'r'), flag(process::WRITE, 'w'), flag(process::EXEC, 'x'), if area.path.is_some() { area.offset } else { 0 }, area.path.unwrap_or_default());
             }
         }
         Command::Files { pid } => {
             for open in kernel.files(&one(pid)?)? {
                 println!("{:>4}  {}", open.number, open.what);
             }
+        }
+        Command::Core { pid, output } => {
+            let process = one(pid)?;
+            let to = output.unwrap_or_else(|| format!("{}.{pid}.core", process.name.replace('/', "_")).into());
+            let written = kernel.write_core(&process, &to)?;
+            println!("{}: {} threads, {} MiB of memory in {:?}; {} MiB is in no page of the machine and is left out", to.display(), written.threads, written.bytes >> 20, started.elapsed(), written.missing >> 20);
         }
     }
     Ok(())
