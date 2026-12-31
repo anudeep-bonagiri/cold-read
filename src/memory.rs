@@ -191,12 +191,13 @@ pub struct Memory {
 impl Memory {
     /// `names` from the lowest layer to the highest, as the worker lists them. A layer that is no longer in the
     /// worker's memory, because no machine there uses it, is read from the pool: `kept` says where it is.
-    pub fn of_layers(names: &[String], size: u64, kept: impl Fn(&str) -> Result<Stream>) -> Result<Self> {
+    pub fn of_layers(names: &[String], size: u64, only_pool: bool, kept: impl Fn(&str) -> Result<Stream>) -> Result<Self> {
+        let open = |name: &str| if only_pool { bail!("asked to read the pool") } else { Layer::open(name) };
         ensure!(!names.is_empty(), "a point without a layer of memory");
         let layers = names
             .iter()
             .rev()
-            .map(|name| Layer::open(name).or_else(|not_here| Layer::of_pool(kept(name).with_context(|| format!("{not_here:#}, and"))?, size)))
+            .map(|name| open(name).or_else(|not_here| Layer::of_pool(kept(name).with_context(|| format!("{not_here:#}, and"))?, size)))
             .collect::<Result<Vec<_>>>()?;
         let size = layers.iter().map(|layer| layer.size).max().unwrap_or(0);
         Ok(Self::new(Source::Layers(layers), size))

@@ -44,6 +44,9 @@ struct Of {
     /// A copy of a machine's memory in a file
     #[arg(long, global = true)]
     file: Option<PathBuf>,
+    /// Read the point's memory from the pool, even while the worker has it in its own
+    #[arg(long, global = true)]
+    pool: bool,
     /// BTF of the guest's kernel, for one that carries none and is not virtax's own
     #[arg(long, global = true)]
     types: Option<PathBuf>,
@@ -112,14 +115,14 @@ fn open(of: &Of) -> Result<Kernel> {
             let record = point::Record::open()?;
             let point = record.point(point)?;
             state = point.state;
-            Memory::of_layers(&point.layers, point.size, |name| record.layer(name))?
+            Memory::of_layers(&point.layers, point.size, of.pool, |name| record.layer(name))?
         }
         (.., Some(machine)) => {
             let record = point::Record::open()?;
             let newest = record.points()?.into_iter().filter(|p| p.machine == *machine).max_by_key(|p| p.made).with_context(|| format!("machine {machine} has no point: capture one with vx machine capture {machine}"))?;
             let point = record.point(&newest.id)?;
             state = point.state;
-            Memory::of_layers(&point.layers, point.size, |name| record.layer(name))?
+            Memory::of_layers(&point.layers, point.size, of.pool, |name| record.layer(name))?
         }
         _ => anyhow::bail!("say what to read: --point ID, --machine ID or --file PATH"),
     };
