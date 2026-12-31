@@ -1,0 +1,118 @@
+mod btf;
+mod kernel;
+mod memory;
+mod process;
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use clap::{Args, Parser, Subcommand};
+
+use btf::Btf;
+use kernel::{Arch, Kernel};
+use memory::Memory;
+
+const TYPES: &[(&str, Arch, &[u8])] = &[("6.18.66", Arch::Arm64, include_bytes!("../profiles/6.18.66-arm64.btf"))];
+const HELD: &str = "/var/lib/virtax/worker/held.json";
+
+/// Reads a virtax point from the outside. No machine is started and nothing is written to the point.
+#[derive(Parser)]
+struct Cli {
+    #[command(flatten)]
+    of: Of,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args)]
+struct Of {
+    /// A machine on this worker: its newest point
+    #[arg(long, global = true)]
+    machine: Option<String>,
+    /// A copy of a machine's memory in a file
+    #[arg(long, global = true)]
+    file: Option<PathBuf>,
+    /// BTF of the guest's kernel, for one that carries none and is not virtax's own
+    #[arg(long, global = true)]
+    types: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// What kernel it is, and how it was found
+    Kernel,
+    /// Its processes
+    Ps {
+        /// And their threads
+        #[arg(long)]
+        threads: bool,
+    },
+    /// A process's memory areas
+    Maps { pid: u32 },
+    /// A process's open files and sockets
+    Files { pid: u32 },
+}
+
+fn layers(machine: &str) -> Result<Vec<String>> {
+    let held: serde_json::Value = serde_json::from_slice(&std::fs::read(HELD).with_context(|| format!("cannot read {HELD}: run this as root on a virtax worker"))?)?;
+    let regions = held[machine]["regions"].as_array().with_context(|| format!("this worker holds no machine {machine}"))?;
+    let region = regions.first().context("the machine has no memory here")?;
+    Ok(region["under"].as_array().into_iter().flatten().filter_map(|name| name.as_str().map(str::to_owned)).collect())
+}
+
+fn open(of: &Of) -> Result<Kernel> {
+    let memory = match (&of.file, &of.machine) {
+        (Some(file), _) => Memory::of_file(file)?,
+        (None, Some(machine)) => Memory::of_layers(&layers(machine)?)?,
+        (None, None) => anyhow::bail!("say what to read: --machine ID or --file PATH"),
+    };
+    Kernel::find(memory, |release, arch| match &of.types {
+        Some(path) => Btf::parse(&std::fs::read(path)?),
+        None => {
+            let known = TYPES.iter().find(|(known, of, _)| *of == arch && release == *known);
+            Btf::parse(known.with_context(|| format!("no type layouts for kernel {release}: give them with --types FILE"))?.2)
+        }
+    })
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let started = std::time::Instant::now();
+    let kernel = open(&cli.of)?;
+    let one = |pid: u32| -> Result<process::Task> { kernel.processes()?.into_iter().find(|t| t.pid == pid).with_context(|| format!("no process {pid}")) };
+    match cli.command {
+        Command::Kernel => {
+            println!("Linux {} on {:?}, {} symbols, {} levels of page tables", kernel.release, kernel.arch, kernel.symbols(), kernel.levels);
+            println!("read {} KiB of {} MiB in {:?}", kernel.memory.read_from_layers.get() >> 10, kernel.memory.size() >> 20, started.elapsed());
+        }
+        Command::Ps { threads } => {
+            println!("{:>6} {:>6} {:>6} {:>5} S {:<16} COMMAND", "PID", "INSIDE", "PARENT", "UID", "NAME");
+            for task in kernel.processes()? {
+                let command = kernel.command(&task).unwrap_or_default().join(" ").replace('\n', "\\n");
+                let command = if command.is_empty() { format!("[{}]", task.name) } else { command.chars().take(100).collect() };
+                println!("{:>6} {:>6} {:>6} {:>5} {} {:<16} {}", task.pid, task.inside, task.parent, task.uid, task.state, task.name, command);
+                if threads {
+                    for thread in kernel.threads(&task)?.iter().filter(|t| t.pid != task.pid) {
+                        println!("{:>6} {:>6} {:>6} {:>5} {}   {}", thread.pid, thread.inside, "", "", thread.state, thread.name);
+                    }
+                }
+            }
+            for task in kernel.hidden()? {
+                println!("{:>6} is not on the kernel's list of processes, and it exists: {}", task.pid, task.name);
+            }
+        }
+        Command::Maps { pid } => {
+            for area in kernel.areas(&one(pid)?)? {
+                let flag = |bit, letter| if area.flags & bit != 0 { letter } else { '-' };
+                let kind = if area.flags & process::SHARED != 0 { 's' } else { 'p' };
+                println!("{:012x}-{:012x} {}{}{}{kind} {:08x} {}", area.start, area.end, flag(process::READ, 'r'), flag(process::WRITE, 'w'), flag(process::EXEC, 'x'), area.offset, area.path.unwrap_or_default());
+            }
+        }
+        Command::Files { pid } => {
+            for open in kernel.files(&one(pid)?)? {
+                println!("{:>4}  {}", open.number, open.what);
+            }
+        }
+    }
+    Ok(())
+}
