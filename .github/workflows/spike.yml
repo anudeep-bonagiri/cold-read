@@ -9,10 +9,12 @@ jobs:
       - run: |
           uname -rm; ls -la /dev/kvm; nproc; free -g | sed -n 2p; df -h / | tail -1
           sudo chmod 666 /dev/kvm
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift; df -h / | tail -1
       - run: scripts/cluster.sh
-      - name: what a point leaves on the worker
+      - name: a machine, a point, and what they leave on the worker
         run: |
           . ~/virtax-one/env
-          vx machine create --help | head -60; vx point --help | head -40; vx image --help | head -30
-          ls -la /dev/virtax* || true; sudo ls -la /var/lib/virtax /etc/virtax || true
+          vx machine create --help | head -70; vx point --help | head -40
+          ls -la /dev/virtax* || true; sudo find /var/lib/virtax -maxdepth 3 | head -60; sudo ls -la /etc/virtax || true
           systemctl list-units 'virtax*' --no-pager || true
+          vx network list; vx image --help | head -30
