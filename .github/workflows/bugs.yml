@@ -1,7 +1,7 @@
 name: real bugs
 on:
   workflow_dispatch:
-    inputs: {names: {description: "a list of cases, as JSON", default: "[]"}}
+    inputs: {names: {description: "a list of cases, as JSON", default: '["glibc-atfork", "lightgbm-fork", "mariadb-audit", "memcached-watchers", "openssh-persist", "python-http-server", "python-logging-fork", "python-pool-dead-worker", "python-pool-many-tasks", "python-session-leak", "python-sqlite-close", "python-ssl-send", "sshfs-itself"]'}}
 jobs:
   bug:
     runs-on: ubuntu-26.04
@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        name: ${{ fromJSON(inputs.names || '["glibc-atfork", "lightgbm-fork", "mariadb-audit", "memcached-watchers", "openssh-persist", "python-http-server", "python-logging-fork", "python-pool-dead-worker", "python-pool-many-tasks", "python-session-leak", "python-sqlite-close", "python-ssl-send", "sshfs-itself"]') }}
+        name: ${{ fromJSON(inputs.names) }}
     steps:
       - uses: actions/checkout@v5
       - run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet > /dev/null 2>&1 & sudo chmod 666 /dev/kvm
