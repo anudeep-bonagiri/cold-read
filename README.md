@@ -37,7 +37,29 @@ cold-read ps                       # every process, from the kernel's own list
 cold-read core PID -o shop.core    # for gdb, with a pid from ps
 ```
 
-BUGS_TABLE
+## Real bugs
+
+Thirteen public bugs of released software, each in the image Docker Hub or the distribution publishes, unchanged. For every one a script makes the bug happen, the machine is frozen, and Cold Read is asked `why`. The words that count as naming the cause were written into `bench/cases` [before the first run](https://github.com/anudeep-bonagiri/cold-read/commit/57d2019).
+
+| Software | What went wrong, by its report | What Cold Read says | |
+|---|---|---|---|
+| memcached 1.5.19 | [the 21st watcher is turned away and a lock is left locked](https://github.com/memcached/memcached/commit/d711d1379a) | `memcached (81) waits for the lock at 0x5601..., which it holds itself. 4 more threads wait behind` | named |
+| MariaDB 10.6.11 | [the audit plugin takes a lock its own thread holds](https://jira.mariadb.org/browse/MDEV-25248), still open | `mariadbd (231) waits for the lock at 0x564a..., which it holds itself` | named in one of two tries; in the other the server crashed first |
+| OpenSSH 7.2p2 | [a connection kept for later keeps the output of the first command open](https://lists.mindrot.org/pipermail/openssh-bugs/2012-March/011164.html) | `waits in read to read from pipe:[4612], which is empty, which only ssh (3153) can write to` | named |
+| CPython 3.10.5 | [a worker of a process pool dies, and nobody reads what it is sent](https://github.com/python/cpython/issues/94777) | `python3 (82) waits to write to pipe:[160], which is full, which only it can read from itself` | named |
+| CPython 3.10.5 | [closing an sqlite3 connection takes a lock with the interpreter's own lock held](https://github.com/python/cpython/issues/86864) | `waits in futex for the lock at 0x5603..., held by python3 (79)` | half: the lock of SQLite, not the interpreter's |
+| CPython 3.6.15 | [one idle connection stops its web server for everybody](https://github.com/python/cpython/issues/75820) | `waits in recvfrom to read from a connection, where nothing came, which only bash (82) can write to` | named |
+| CPython 3.12.6 | [every look at a TLS session leaks one](https://github.com/python/cpython/issues/116810), until the kernel panics | `Kernel panic - not syncing: Out of memory: compulsory panic_on_oom is enabled` | half: why the machine died, not what leaked |
+| LightGBM 4.6.0 | [a forked child waits for threads its parent has](https://lightgbm.readthedocs.io/en/v4.6.0/FAQ.html) | `waits on the word at 0x55b8... for another thread, and it has no other: python3 (77), which it was forked from, has 4` | missed at first |
+| CPython 3.6.15 | [a fork while another thread is logging](https://github.com/python/cpython/issues/50970) | `waits on the word at 0x5638... for another thread, and it has no other: python3 (77), which it was forked from, has 2` | missed at first |
+| sshfs 3.7.3 | [mounted inside what it serves](https://bugzilla.redhat.com/show_bug.cgi?id=437644) | `waits in statx for a file system that a program serves, which only sshfs (1267) can answer for` | missed: not who sshfs waits for |
+| CPython 3.13.6 | [a TLS socket that is being read cannot be written to](https://github.com/python/cpython/issues/137583) | the thread that reads, and that nobody else can write to it | missed: its lock does not say who holds it |
+| glibc 2.31 | [a fork handler that registers another](https://sourceware.org/bugzilla/show_bug.cgi?id=24595) | the thread and the word it waits on | missed: the same |
+| CPython 3.11.4 | [many tasks for a process pool fill a pipe](https://github.com/python/cpython/issues/105829) | | did not happen here |
+
+An answer took 0.1 to 0.4 seconds. Nine of the thirteen images have no `ps`, and none has `strace` or `gdb`. The two marked "missed at first" were named after `why` learned what a fork leaves behind, which it learned from them. Some of the scripts did not cause their bug at first and were corrected; the words that count were not changed. A fourteenth, a frozen file system, was dropped: it needs a detector of hung tasks that virtax's kernel is built without.
+
+`bench/run.sh` does it again on any cluster.
 
 ## Why not a fork, or drgn?
 
@@ -50,7 +72,7 @@ BUGS_TABLE
 
 **drgn, crash and Volatility** read a kernel's memory too, once they have it as a crash dump. Nothing gave them a point until now: `cold-read dump` does, and drgn opens it. What they cannot do is what a point knows and a crash dump does not. Two points share the layers that were frozen before the first of them, so the layers they do not share are, page for page, what was written in between. `diff` starts from that list, looks at nothing else, and asks the kernel's page descriptors whose each page is.
 
-**[whodunit](https://github.com/itssaharsh/whodunit)**, another entry, names the line of code that wrote a wrong value, by running copies of a server that was started under it. Cold Read needs nothing beforehand and runs nothing. It says which process and which file, and not which line.
+**[whodunit](https://github.com/itssaharsh/whodunit)**, another entry, names the line of code that wrote a wrong value, by playing back a server that was started under it. Cold Read needs nothing beforehand and runs nothing. It says which process and which file, and not which line.
 
 ## Use it on a cluster
 
@@ -93,7 +115,7 @@ To keep a machine that panics, so that it can be read, run `echo 0 > /proc/sys/k
 
 ## What is tested
 
-- `tests/live.sh` makes machines on a real cluster, freezes them, and holds what Cold Read says against what was known before: the machine's own `/proc`, gdb, and programs that write a known amount. LIVE_COUNT on x86-64.
+- `tests/live.sh` makes machines on a real cluster, freezes them, and holds what Cold Read says against what was known before: the machine's own `/proc`, gdb, and programs that write a known amount. All 50 checks pass on x86-64. On arm64 all 46 pass that do not need a fork; the forks are not tested there.
 - `tests/full-vm.sh` does it with a whole VM: Debian 13's own image and kernel (6.12), where virtax runs nothing. drgn, with the debug symbols Debian publishes, lists the same 85 processes from `cold-read dump` as `cold-read ps`.
 - `tests/hostile.rs` damages a point at random and gives it false kernels. In 3,600 damaged memories Cold Read never crashed and never hung.
 - `cargo test` runs on any computer, without virtax and without root.

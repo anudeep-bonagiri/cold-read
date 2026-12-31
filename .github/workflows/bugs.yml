@@ -1,6 +1,5 @@
 name: real bugs
 on:
-  push: {branches: [bench]}
   workflow_dispatch:
     inputs: {names: {description: "a list of cases, as JSON", default: "[]"}}
 jobs:

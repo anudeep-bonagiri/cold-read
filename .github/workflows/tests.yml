@@ -1,9 +1,12 @@
-name: live
-on: {workflow_dispatch: {}, push: {branches: [spike]}}
+name: tests
+on:
+  push: {branches: [main], paths-ignore: ["**.md", "demo/**", "bench/**"]}
+  workflow_dispatch:
+    inputs: {types: {description: "make profiles/ again instead", type: boolean, default: false}}
 jobs:
   # on any computer: no virtax and no root
   offline:
-    if: github.event_name == 'push'
+    if: ${{ !inputs.types }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
@@ -12,7 +15,7 @@ jobs:
         env: {HOSTILE_CASES: 2000}
   # on a real cluster of one server, made for this and gone afterwards
   live:
-    if: github.event_name == 'push'
+    if: ${{ !inputs.types }}
     runs-on: ubuntu-26.04
     timeout-minutes: 25
     strategy:
@@ -33,7 +36,7 @@ jobs:
         with: {name: shop-x86-64, path: shop-x86-64.mem}
   # that profiles/ is what Virtax's published configuration of its kernel gives
   types:
-    if: github.event_name == 'workflow_dispatch'
+    if: ${{ inputs.types }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
