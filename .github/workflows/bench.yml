@@ -10,7 +10,7 @@ jobs:
         name: [glibc-atfork, lightgbm-fork, mariadb-audit, memcached-watchers, openssh-persist, python-http-server, python-logging-fork, python-pool-dead-worker, python-pool-many-tasks, python-session-leak, python-sqlite-close, python-ssl-send, sshfs-itself]
     steps:
       - uses: actions/checkout@v5
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet; sudo chmod 666 /dev/kvm
+      - run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet > /dev/null 2>&1 & sudo chmod 666 /dev/kvm
       - run: cargo build --release
       # Docker on this runner lets nothing through that is not its own, and some of the bugs come with a package
       - run: sudo systemctl stop docker docker.socket || true; sudo iptables -P FORWARD ACCEPT; sudo iptables -F FORWARD || true

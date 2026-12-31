@@ -20,7 +20,7 @@ jobs:
       matrix: {what: [live, full-vm]}
     steps:
       - uses: actions/checkout@v5
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet; sudo chmod 666 /dev/kvm
+      - run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet > /dev/null 2>&1 & sudo chmod 666 /dev/kvm
       - run: (sudo apt-get update -qq; sudo apt-get install -y -qq gdb jq python3-drgn) > /dev/null
       - run: cargo build --release
       - run: scripts/cluster.sh

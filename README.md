@@ -1,58 +1,77 @@
 # Cold Read
 
-Cold Read opens a virtax point without starting it, and tells you what was going on inside the machine when it was taken: its processes, what each thread was waiting for, its kernel's log, and a core file of any program for gdb.
+Cold Read opens a virtax point without starting it, and says what was going on in the machine: what is stuck and on whom, who wrote what since the last point, and what a dead kernel said last.
 
-Nothing is installed in the machine, no code of the machine runs, and the point is only read. It takes about 50 ms.
+Nothing is installed in the machine, none of its code runs, and the point is only read.
 
 ```
-$ cold-read --point pnt_07556be08b0d280d6a73 why 72
-    72 shop             waits in futex on the word at 0xffff9bd36948
-    74 pay              waits in futex for the lock at 0x4b1940, held by audit (75)
-    75 audit            waits in futex for the lock at 0x4b1970, held by pay (74)
-    76 spin             was running, on processor 0
-deadlock: pay (74) waits for audit (75) and back
+$ cold-read --point pnt_9c0e... why
+stuck for good: memcached (81) waits for the lock at 0x55b9f5d71b80, which it holds itself. 4 more threads wait behind
+```
+
+That is memcached 1.5.19 as Docker Hub has it, with [a bug its authors fixed in 1.5.20](https://github.com/memcached/memcached/commit/d711d1379a). The image has no `ps`, no `strace` and no `gdb`. Cold Read took 115 ms.
+
+```
+$ cold-read diff pnt_3b50... pnt_c128...
+4.4 s apart: 32288 KiB written, 30732 KiB of it not as it was
+ KiB WRITTEN      CHANGED  WHO                      WHAT
+       20480        20480  ledger (73)              mapped memory
+        5120         5120  file                     /tmp/ledger.log
+         864          400  nobody                   free again
+         ...
+$ cold-read diff pnt_3b50... pnt_c128... --pid 73
+0000004a0000-0000004a2000 its own copy of /tmp/ledger: 32 bytes in 1 places changed, 0 KiB new
+  0000004a0040  "account 7: balance 1250.00"  ->  "account 7: balance 0.00"
 ```
 
 ## Try it now, with no cluster
 
-`tests/shop-arm64.mem` is a small copy (2.5 MB) of a real point. It reads on any Linux or macOS computer with Rust:
+`tests/` has small copies (3 to 4 MB) of two real points, one from an arm64 worker and one from an x86-64 one. They read on any Linux or macOS computer with Rust:
 
 ```
 cargo build --release
-alias cold-read="target/release/cold-read --file tests/shop-arm64.mem"
-cold-read ps              # every process, from the kernel's own list
-cold-read why 72          # the deadlock above
-cold-read check           # a process that hides
-cold-read recover 73 -o helper     # its program, which it had deleted from the disk
-cold-read core 72 -o shop.core     # for gdb
+alias cold-read="target/release/cold-read --file tests/shop-x86-64.mem"
+cold-read why                      # a deadlock, found in the whole machine
+cold-read check                    # a process that hides
+cold-read ps                       # every process, from the kernel's own list
+cold-read core PID -o shop.core    # for gdb, with a pid from ps
 ```
 
-## Why not start a fork of the point, and look there?
+BUGS_TABLE
 
-Often that is the right thing to do, and virtax makes it easy. Cold Read is for the times when it does not work:
+## Why not a fork, or drgn?
+
+**A fork of the point** is often the right thing, and virtax makes it easy. It does not help when:
 
 - **The machine is dead.** After a kernel panic virtax says `Phase: running`, and `vx machine exec` says that nothing answers. A fork of it is just as dead. `cold-read dmesg` prints the panic and who caused it.
-- **The machine lies.** In the test, a program deletes its own file, takes the name of a kernel thread and keeps itself out of `ps`. A fork has the same lying `ps`. Cold Read follows the kernel's own structures, finds it, says what is wrong with it and writes its program back out of memory.
+- **The machine lies.** In the test, a program deletes its own file, takes the name of a kernel thread and keeps itself out of `ps`. A fork has the same lying `ps`. Cold Read follows the kernel's own structures, finds it, and writes its program back out of memory.
 - **There is no way in.** Virtax runs nothing inside an `efi` machine, so there is no `exec` there. An image without a shell or a debugger is the same.
-- **It must not run.** A fork goes on where the machine was: it sends what it was about to send. A point that is only read does nothing.
+- **It must not run.** A fork goes on where the machine was: it sends what it was about to send.
+
+**drgn, crash and Volatility** read a kernel's memory too, once they have it as a crash dump. Nothing gave them a point until now: `cold-read dump` does, and drgn opens it. What they cannot do is what a point knows and a crash dump does not. Two points share the layers that were frozen before the first of them, so the layers they do not share are, page for page, what was written in between. `diff` starts from that list, looks at nothing else, and asks the kernel's page descriptors whose each page is.
+
+**[whodunit](https://github.com/itssaharsh/whodunit)**, another entry, names the line of code that wrote a wrong value, by running copies of a server that was started under it. Cold Read needs nothing beforehand and runs nothing. It says which process and which file, and not which line.
 
 ## Use it on a cluster
 
 On a worker, as root:
 
 ```
-cold-read points                      # every point of the cluster, and its machine
-cold-read --point pnt_... ps --threads
-cold-read --machine mch_... why 72 --stack     # the machine's newest point, and where each thread is in the kernel
+cold-read points                               # every point of the cluster, and its machine
+cold-read --machine mch_... why                # the machine's newest point: all that is stuck in it
+cold-read --point pnt_... why 72 --stack       # one process, and where each thread is in the kernel
+cold-read diff pnt_... pnt_...                 # two points of one machine, or of two forks of one point
 ```
 
 | Command | What it says |
 |---|---|
-| `ps`, `maps`, `files`, `calls` | what `/proc` would: processes, memory areas, open files, sockets and their state, the call each thread is in |
-| `why` | what each thread waits for, who holds the lock, and any ring of threads that wait for each other. `--stack` adds the kernel stack |
-| `core` | an ELF core file with every thread, its registers and the memory that is there. gdb, lldb and [pystack](https://github.com/bloomberg/pystack) open it |
+| `why` | what each thread waits for and who could end it: glibc's mutexes, threads and children that are to end, pipes, sockets, file locks. What is stuck for good is said so |
+| `diff` | who wrote what between two points: process and area, file, kernel cache. With `--pid`, each place in a process's memory that changed, before and after |
+| `ps`, `maps`, `files`, `calls` | what `/proc` would |
 | `dmesg` | the kernel's log |
-| `check` | processes missing from the kernel's list, programs deleted from the disk, false kernel threads, memory both written to and run, system calls that lead outside the kernel |
+| `core` | a core file of a process with every thread, its registers and the memory that is there. gdb, lldb and [pystack](https://github.com/bloomberg/pystack) open it |
+| `dump` | the whole memory as a crash dump of the kernel, for drgn and crash |
+| `check` | processes missing from the kernel's list, programs deleted from the disk, false kernel threads, memory both written to and run, calls into the kernel that were diverted |
 | `recover` | the program a process runs, out of the page cache |
 | `copy` | the point's memory in one file, to read on another computer with `--file`. `--small` keeps only what the other commands read |
 
@@ -60,36 +79,35 @@ To keep a machine that panics, so that it can be read, run `echo 0 > /proc/sys/k
 
 ## How it works
 
-**The memory.** A capture freezes the layers of a machine's memory in virtax's host module, and a point is a stack of frozen layers. Cold Read finds their names in the worker's record of the cluster (a copy of it, so the worker's files are never opened twice), and opens each with `VIRTAX_STORAGE_OUTGOING` on `/dev/virtax-storage`. That is the call virtax's own storage server uses to send a layer to the pool: it opens a finished layer to be read and has no way to write. Once no machine on the worker uses a layer the module lets it go, and Cold Read reads it from the pool: 64 MiB segments, an index of runs, then the pages. Either way a page is looked for from the top layer down, and only the pages that are asked for are read.
+**The memory.** A capture freezes the layers of a machine's memory in virtax's host module, and a point is a stack of frozen layers. Cold Read takes their names from a copy of the worker's record of the cluster, and opens each with `VIRTAX_STORAGE_OUTGOING` on `/dev/virtax-storage`. That is the call virtax's own storage server uses to send a layer to the pool: it opens a finished layer to be read, and has no way to write. Once no machine on the worker uses a layer the module lets it go, and Cold Read reads it from the pool, with every checksum and name checked, because a place in the pool can have been given to another machine since. A page is looked for from the top layer down, and only the pages that are asked for are read.
 
-**The kernel.** Nothing tells Cold Read where the kernel is. It looks for the page of `VMCOREINFO` a Linux kernel keeps for its own crash dumps, which says where the page tables and the compressed symbol table are. From there it walks page tables itself (arm64 with 4 or 5 levels, x86-64 with 4 or 5) and unpacks 100,000 to 200,000 symbols. The symbol table is checked against what the kernel says of itself, so a table read wrong stops it.
+**The kernel.** Nothing in a point says where the kernel is. A Linux kernel keeps a page about itself for crash dumps (`VMCOREINFO`), and Cold Read looks for that. But any program in the machine can fill a page with the same words, and lead a reader to a kernel of its own making. So the page counts only if the page tables the processors were using lead to what it says. Virtax saves the processors' registers beside the memory (`CR3`, `TTBR1_EL1`), where nothing in the machine reaches them. From there Cold Read walks page tables itself and unpacks the kernel's own symbol table.
 
-**The types.** To follow a `task_struct` you have to know where its fields are. A distribution's kernel carries that in its own memory (BTF), and Cold Read uses it. Virtax's guest kernel is built without it. `profiles/make.sh` makes it from the kernel version and configuration virtax publishes, by compiling one small object, in about 30 seconds.
+**The types.** To follow a `task_struct` you have to know where its fields are. A distribution's kernel carries that in its own memory (BTF), and Cold Read uses it. Virtax's guest kernel is built without it, so `profiles/make.sh` makes it from the version and configuration virtax publishes, by compiling one small object.
 
-**Processes** are followed from `init_task`, and a second time through the table of pids. Memory areas come out of the maple tree, open files out of the file table, file contents out of the page cache's xarray.
+**Who wrote what.** For each page that comes from another layer than before, the kernel's descriptor of the page (`struct page`) says what it is: a slab of kernel objects, a page table, a page of a file, or a program's own memory. For the last, Cold Read walks the page tables of every process to find whose. Then it compares the two versions.
 
-**Registers.** A thread that sleeps left its registers on its kernel stack. A thread that was running did not: they were in the processor. Virtax keeps the processors' state beside the memory, so Cold Read takes them from there and finds which thread was on which processor from the kernel's per-processor data. In the test, gdb shows the exact line a busy loop was at.
+**What is stuck.** A sleeping thread left its registers on its kernel stack, with the call it made and what for. The lock, the pipe, the child or the file it named there leads to who can end the wait. A thread is stuck for good if everybody who could end its wait is stuck as well, and no time runs out. A thread that was running has its registers in no memory at all: they are taken from what virtax saved of the processor.
 
-**Kernel stacks** are unwound from frame records on arm64, and on x86-64 with the ORC tables in the kernel's memory, as the kernel does it.
+**A memory that means harm.** What is read belongs to whoever runs the machine. Every list, tree and table is walked with a bound, text is stripped of what steers a terminal, files are written for root alone, and Cold Read is the first process the kernel ends if the worker runs out of memory, before any machine.
 
 ## What is tested
 
-`tests/live.sh` makes machines on a real cluster, freezes them, and holds what Cold Read says against what the machine's own `/proc` said before the capture. The same 24 checks pass on x86-64 and on arm64: 116 to 141 memory areas, every open file and every thread's system call are the same, gdb shows the deadlock and the busy loop at their source lines, a deleted program comes back byte for byte, a panicked machine is read, and a point is read after its machine is gone.
-
-`tests/full-vm.sh` does it with a whole VM: Debian 13's own cloud image and kernel (6.12), where virtax runs nothing.
-
-`cargo test` reads the small copy, on any computer.
+- `tests/live.sh` makes machines on a real cluster, freezes them, and holds what Cold Read says against what was known before: the machine's own `/proc`, gdb, and programs that write a known amount. LIVE_COUNT on x86-64.
+- `tests/full-vm.sh` does it with a whole VM: Debian 13's own image and kernel (6.12), where virtax runs nothing. drgn, with the debug symbols Debian publishes, lists the same 85 processes from `cold-read dump` as `cold-read ps`.
+- `tests/hostile.rs` damages a point at random and gives it false kernels. In 3,600 damaged memories Cold Read never crashed and never hung.
+- `cargo test` runs on any computer, without virtax and without root.
 
 ## What it does not do
 
-- It reads Linux guests, x86-64 and arm64, with 4 KiB pages.
-- It knows virtax's guest kernel 6.18.66 and any kernel that carries BTF. Another kernel needs `--types`.
-- A layer that is only in the pool is read when the pool is a file or a disk of the worker. From an NVMe over TCP target or a bucket it is not: read the point on a worker that has it, or `copy` it there.
+- It reads Linux guests, x86-64 and arm64, with 4 KiB pages. Registers of 32-bit programs are not read.
+- It knows virtax's guest kernel 6.18.66 and any kernel that carries BTF. Another needs `--types`.
+- A layer that is only in the pool is read when the pool is a file or a disk of the worker, not from an NVMe over TCP target or a bucket.
+- `why` names the holder of a glibc mutex. Locks that do not say who holds them (semaphores, Go's and CPython 3.13's own) are shown as the word a thread waits on. The core file has the rest.
 - Pages that were swapped out, or never read from their file, are not in the memory. A core file leaves them out and says how much that is.
-- `why` names the holder of a glibc mutex. Other locks are shown as the word they wait on.
 
 ## What is new
 
-All of this was written for the virtax holiday hackathon, from December 31, 2026 on. It builds on the crates `clap`, `anyhow`, `libc`, `flate2` and `fjall`, and on the interface header of virtax's host module (GPL-2.0 or MIT). It contains no code of virtax.
+All of this was written for the virtax holiday hackathon, from December 31, 2026 on. It uses the crates `clap`, `anyhow`, `libc`, `flate2`, `crc32c` and `fjall`, and the interface header of virtax's host module (GPL-2.0 or MIT). It contains no other code of virtax.
 
 MIT licence.
