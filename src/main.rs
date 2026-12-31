@@ -115,9 +115,8 @@ fn open(of: &Of) -> Result<Kernel> {
             Memory::of_layers(&point.layers, point.size, |name| record.layer(name))?
         }
         (.., Some(machine)) => {
-            // the newest: the one of the most layers, or of the last made
             let record = point::Record::open()?;
-            let newest = record.points()?.into_iter().filter(|p| p.machine == *machine).max_by_key(|p| p.layers.len()).with_context(|| format!("machine {machine} has no point: capture one with vx machine capture {machine}"))?;
+            let newest = record.points()?.into_iter().filter(|p| p.machine == *machine).max_by_key(|p| p.made).with_context(|| format!("machine {machine} has no point: capture one with vx machine capture {machine}"))?;
             let point = record.point(&newest.id)?;
             state = point.state;
             Memory::of_layers(&point.layers, point.size, |name| record.layer(name))?

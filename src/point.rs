@@ -21,6 +21,8 @@ pub struct Point {
     /// From the lowest to the highest.
     pub layers: Vec<String>,
     pub size: u64,
+    /// When it was taken: seconds since 1970, and nanoseconds.
+    pub made: (u64, u64),
     /// `virtax.vmm.saved.State`, where the pool is a file or a disk of this worker.
     pub state: Option<Vec<u8>>,
 }
@@ -80,14 +82,16 @@ impl Record {
     /// Every point of the cluster with memory: its id and its machine's.
     pub fn points(&self) -> Result<Vec<Point>> {
         // cluster.proto: TakenHere { point = 1, of = 2: Taken { memory = 2: MemoryRegion { size = 2, layers = 3 } }, machine = 3 }
-        // and model.proto: Point { id = 1, of = 2 }
-        let of: std::collections::HashMap<String, String> = self.rows("points")?.iter().map(|row| (wire::text(row, 1), wire::text(row, 2))).collect();
+        // and model.proto: Point { id = 1, of = 2, made = 9 }
+        let shown = self.rows("points")?;
+        let shown = |id: &str| shown.iter().find(|row| wire::text(row, 1) == id);
         Ok(self
             .rows("taken")?
             .iter()
             .map(|row| Point {
                 id: wire::text(row, 1),
-                machine: of.get(&wire::text(row, 1)).cloned().unwrap_or_default(),
+                machine: shown(&wire::text(row, 1)).map(|point| wire::text(point, 2)).unwrap_or_default(),
+                made: shown(&wire::text(row, 1)).map(|point| wire::bytes(point, 9)).map_or((0, 0), |made| (wire::number(made, 1), wire::number(made, 2))),
                 layers: wire::all(wire::bytes(row, 2), 2).flat_map(|region| wire::all(region, 3)).map(|name| String::from_utf8_lossy(name).into_owned()).collect(),
                 size: wire::all(wire::bytes(row, 2), 2).map(|region| wire::number(region, 2)).sum(),
                 state: None,
