@@ -64,6 +64,41 @@ fn clean_lines(info: &str) -> String {
     info.lines().map(clean).collect::<Vec<_>>().join("\n")
 }
 
+/// Goes over the memory for pages that begin as the kernel's page about itself does.
+struct Search {
+    left: std::vec::IntoIter<(u64, u64)>,
+    /// The part that is looked through: where it is, how far that is done, and its bytes.
+    at: u64,
+    done: usize,
+    bytes: Vec<u8>,
+}
+
+impl Search {
+    fn new(memory: &Memory) -> Self {
+        const AT_ONCE: u64 = 1 << 20;
+        let parts: Vec<(u64, u64)> = memory.held().into_iter().flat_map(|(from, size)| (from..from + size).step_by(AT_ONCE as usize).map(move |at| (at, (from + size - at).min(AT_ONCE)))).collect();
+        Self { left: parts.into_iter(), at: 0, done: 0, bytes: Vec::new() }
+    }
+
+    fn next(&mut self, memory: &Memory) -> Result<Option<(u64, String)>> {
+        loop {
+            while self.done < self.bytes.len() {
+                let (at, page) = (self.at + self.done as u64, &self.bytes[self.done..self.done + PAGE as usize]);
+                self.done += PAGE as usize;
+                // the kernel's own copy of the words in its image has a format in place of the release
+                if page.starts_with(HEAD) && page.get(HEAD.len()).is_some_and(u8::is_ascii_digit) {
+                    let end = page.iter().position(|b| *b == 0).unwrap_or(page.len());
+                    return Ok(Some((at, String::from_utf8_lossy(&page[..end]).into_owned())));
+                }
+            }
+            let Some((at, size)) = self.left.next() else { return Ok(None) };
+            self.bytes.resize((size - size % PAGE) as usize, 0);
+            (self.at, self.done) = (at, 0);
+            memory.read_offset(at, &mut self.bytes)?;
+        }
+    }
+}
+
 /// Where a kernel's image begins: below are its addresses for all of the machine's memory.
 const IMAGE_X86_64: u64 = 0xffff_ffff_8000_0000;
 const IMAGE_ARM64: u64 = 0xffff_8000_0000_0000;
@@ -80,39 +115,37 @@ impl Kernel {
     /// lead to what it says, and the kernel's own pointer leads back to it. The processors' registers were saved by
     /// virtax, not by the machine: a program in it reaches neither them nor the tables they point at.
     pub fn find(memory: Memory, state: Option<Vec<u8>>, types: impl Fn(&str, Arch) -> Result<Btf>) -> Result<Self> {
-        let pages = Self::described(&memory)?;
+        let mut search = Search::new(&memory);
         let mut kernel = Self {
             memory, state, arch: Arch::Arm64, release: String::new(), info: String::new(), levels: 4, tables: 0,
             types: Btf::parse(&[&[0x9f, 0xeb, 1, 0, 24, 0, 0, 0][..], &[0; 24]].concat())?,
             symbols: HashMap::new(), sorted: Vec::new(), pages: RefCell::default(), fields: RefCell::default(),
         };
-        let (mut good, mut last, mut refused) = (Vec::new(), None, None);
-        for (i, (at, info)) in pages.iter().enumerate() {
-            match kernel.try_as(*at, info) {
+        let (mut good, mut refused, mut met) = (None, None, 0);
+        while let Some((at, info)) = search.next(&kernel.memory)? {
+            met += 1;
+            match kernel.try_as(at, &info) {
+                // the kernel has one pointer to one page, so no other can be right
+                Ok(()) if kernel.state.is_some() => {
+                    (good, refused) = (Some((at, info)), None);
+                    break;
+                }
                 Ok(()) => {
-                    good.push(i);
-                    last = Some(i);
+                    ensure!(good.is_none(), "two pages of this memory say they are the kernel's, and without the state of the processors nothing tells which is");
+                    good = Some((at, info));
                 }
-                Err(error) => {
-                    refused = Some(error);
-                    last = None;
-                }
+                Err(error) => refused = Some(error),
             }
         }
-        let first = match (good.as_slice(), refused) {
-            ([], None) => bail!("no Linux kernel is found in this memory: the machine has not booted yet, or its kernel was built without CONFIG_VMCORE_INFO"),
-            ([], Some(error)) => return Err(error),
-            ([only], _) => *only,
-            ([first, ..], _) => {
-                ensure!(kernel.state.is_some(), "{} pages of this memory say they are the kernel's, and without the state of the processors nothing tells which is", good.len());
-                *first
-            }
-        };
-        if last != Some(first) {
-            kernel.try_as(pages[first].0, &pages[first].1)?;
+        match (good, refused) {
+            (None, None) => bail!("no Linux kernel is found in this memory: the machine has not booted yet, or its kernel was built without CONFIG_VMCORE_INFO"),
+            (None, Some(error)) => return Err(error),
+            // the last that was tried is another
+            (Some((at, info)), Some(_)) => kernel.try_as(at, &info)?,
+            (Some(_), None) => {}
         }
-        if pages.len() > 1 {
-            eprintln!("cold-read: {} pages of this memory say they are the kernel's; the one the processors' own page tables lead to is read", pages.len());
+        if met > 1 {
+            eprintln!("cold-read: {met} pages of this memory say they are the kernel's, and all but one are not");
         }
         kernel.types = match kernel.own_types() {
             Some(own) => own?,
@@ -149,7 +182,7 @@ impl Kernel {
         }
         self.memory.stretches = stretches;
         self.memory.stretches.push(Stretch { at: top.next_multiple_of(1 << 30), size: growth, offset: base });
-        self.info = clean_lines(info);
+        let before = std::mem::replace(&mut self.info, clean_lines(info));
         self.release = clean(line(info, "OSRELEASE").unwrap_or_default());
         self.pages.borrow_mut().clear();
         if let Some(state) = &self.state {
@@ -157,34 +190,17 @@ impl Kernel {
             let agrees = roots.iter().any(|root| *root == self.tables || self.translate(*root, tables) == Some(self.tables));
             ensure!(agrees, "what says it is the kernel is not where the processors' own page tables lead");
         }
-        self.read_symbols().context("cannot read the kernel's symbol table")?;
+        // the same table is not read twice, however many pages lead to it
+        let table = |info: &str| info.lines().filter(|l| ["SYMBOL(kallsyms_", "SYMBOL(_stext)", "SYMBOL(swapper_pg_dir)"].iter().any(|n| l.starts_with(n))).map(str::to_owned).collect::<Vec<_>>();
+        if self.symbols.is_empty() || table(&before) != table(&self.info) {
+            self.symbols.clear();
+            self.read_symbols().context("cannot read the kernel's symbol table")?;
+        }
         let back = self.u64(self.symbol("vmcoreinfo_data")?).ok().and_then(|to| self.translate(self.tables, to)).and_then(|to| self.memory.offset_of(to));
         ensure!(back == Some(at), "what says it is the kernel's page is not the one the kernel's own pointer leads to");
         // read where it is, so that a small copy has it
         self.u32(self.u64(self.symbol("vmcoreinfo_data")?)?)?;
         Ok(())
-    }
-
-    /// Every page of the memory that begins as the kernel's page about itself does.
-    fn described(memory: &Memory) -> Result<Vec<(u64, String)>> {
-        const AT_ONCE: usize = 4 << 20;
-        let (mut bytes, mut found) = (vec![0; AT_ONCE], Vec::new());
-        for (from, length) in memory.held() {
-            let mut at = from;
-            while at < from + length {
-                let part = &mut bytes[..(from + length - at).min(AT_ONCE as u64) as usize];
-                memory.read_offset(at, part)?;
-                for (i, page) in part.chunks(PAGE as usize).enumerate() {
-                    // the kernel's own copy of the words in its image has a format in place of the release
-                    if page.starts_with(HEAD) && page.get(HEAD.len()).is_some_and(u8::is_ascii_digit) && found.len() < 1 << 12 {
-                        let end = page.iter().position(|b| *b == 0).unwrap_or(page.len());
-                        found.push((at + i as u64 * PAGE, String::from_utf8_lossy(&page[..end]).into_owned()));
-                    }
-                }
-                at += part.len() as u64;
-            }
-        }
-        Ok(found)
     }
 
     fn read_symbols(&mut self) -> Result<()> {

@@ -120,7 +120,7 @@ fn a_program_that_says_it_is_the_kernel_is_not_believed() {
         let said = run(&copy, &["ps"]).expect(what);
         std::fs::remove_file(&copy).expect("removed");
         assert_eq!((said.0, &said.1), (true, &truth.1), "{what}: {}", said.2);
-        assert!(said.2.contains("2 pages of this memory say they are the kernel's"), "{what}: {}", said.2);
+        assert!(said.2.contains("2 pages of this memory say they are the kernel's, and all but one are not"), "{what}: {}", said.2);
     }
     // without what virtax saved, two that agree with themselves cannot be told apart, and neither is taken
     let blind = Copy { state: Vec::new(), ..sample.with_page(b"OSRELEASE=6.18.66\n") }.write("blind");
