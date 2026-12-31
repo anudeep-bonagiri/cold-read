@@ -81,13 +81,17 @@ has "gdb: pay waits at its line" "in pay .*shop.c:[0-9]+" gdb.txt; has "gdb: aud
 has "gdb: spin was counting, from its processor's registers" "^#0 .*count_forever.*shop.c:[0-9]+" gdb.txt
 # it counts in a register. Without the state of the processors, the last to be known of it is from when the kernel's
 # clock last stopped it; with it, it is how far it was when the machine was frozen
-read_it copy -o whole.mem >/dev/null; mine whole.mem; python3 "$here/without_state.py" whole.mem bare.mem
 spin=$(read_it ps --threads | awk '$NF == "spin" {print $2}')
 counted() {
   "$bin" --file "$1" core "$shop" -o "$1.core" >/dev/null
   gdb -nx -batch -ex "file shop" -ex "core-file $1.core" -ex 'thread apply all printf "at %ld\n", $'"$([ "$arch" = arm64 ] && echo x19 || echo rbx)" 2>/dev/null | awk -v of="(LWP $spin)" '/^Thread/ {mine = index($0, of)} /^at/ && mine {print $2}'
 }
-new=$(counted whole.mem); old=$(counted bare.mem)
+first=$p; for _ in 1 2 3 4 5 6; do
+  read_it copy -o whole.mem >/dev/null; mine whole.mem; python3 "$here/without_state.py" whole.mem bare.mem
+  new=$(counted whole.mem); old=$(counted bare.mem)
+  # the two are the same where the clock had just stopped it: then it is frozen again
+  [ "$new" -gt "$old" ] && break; p=$(freeze "$m")
+done; p=$first
 if [ "$new" -gt "$old" ] && [ "$old" -gt 0 ]; then ok "gdb: it had counted to $new, and $((new - old)) of that is only in the saved processor"; else bad "it had counted to $new and to $old"; fi
 if [ "$(grep -c '^Thread' gdb.txt)" = 4 ]; then ok "gdb: four threads"; else bad "gdb: $(grep -c '^Thread' gdb.txt) threads"; fi
 echo "machine=$m point=$p pid=$shop work=$work" > ~/virtax-one/test

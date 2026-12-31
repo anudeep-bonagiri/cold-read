@@ -1,6 +1,0 @@
-#!/bin/bash
-echo 0 > /proc/sys/kernel/panic; echo 10 > /proc/sys/kernel/hung_task_timeout_secs; echo 1 > /proc/sys/kernel/hung_task_panic
-(apt-get update; apt-get install -y e2fsprogs util-linux) >/dev/null 2>&1
-mkdir -p /data /mnt/l; truncate -s 200M /disk; mkfs.ext4 -q /disk; mount -o loop /disk /data
-truncate -s 64M /data/i; mkfs.ext4 -q /data/i; mount -o loop /data/i /mnt/l
-dd if=/dev/zero of=/mnt/l/f bs=1M count=8; fsfreeze -f /data; sync -f /mnt/l; echo "no hang"

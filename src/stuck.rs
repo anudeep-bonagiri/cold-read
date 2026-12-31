@@ -1,8 +1,8 @@
 //! Who waits for whom, over the whole machine.
 //!
 //! A thread that sleeps says in its registers which call it made and with what. What it named there leads to what it
-//! waits for (a mutex, a pipe, a child, a file), and the kernel knows who has the other end of that. A ring of these
-//! never ends, and neither does a wait for somebody who is gone.
+//! waits for (a mutex, a pipe, a child, a file), and the kernel knows who has the other end of that. A thread is stuck
+//! for good if everybody who could end its wait is stuck for good as well, and no time runs out.
 
 use std::collections::{HashMap, HashSet};
 
@@ -15,13 +15,13 @@ use crate::process::Task;
 #[derive(Debug, Clone, PartialEq)]
 pub enum For {
     Thread(u32),
-    /// Any thread of a process, by the number of the process.
-    Process(u32),
+    /// Any thread of any of these processes.
+    Processes(Vec<u32>),
     Itself,
     /// Nobody can ever do it.
     Nobody,
-    /// More than one could, or it is not known who.
-    Open,
+    /// It is not known who.
+    Unknown,
 }
 
 #[derive(Debug, Clone)]
@@ -29,6 +29,16 @@ pub struct Wait {
     /// As it is said after "waits": "for the lock at 0x1000, held by audit (75)".
     pub what: String,
     pub on: For,
+    /// Whether it gives up by itself after a time.
+    pub ends: bool,
+    /// Whether all that is known is where it sleeps, and not what for.
+    pub vague: bool,
+}
+
+impl Wait {
+    fn new(what: String, on: For) -> Self {
+        Self { what, on, ends: false, vague: false }
+    }
 }
 
 pub struct Thread {
@@ -77,12 +87,13 @@ impl Everybody {
         others.sort_unstable();
         others.dedup();
         let names: Vec<String> = others.iter().map(|pid| if *pid == me.tgid { "itself".into() } else { self.name(*pid) }).collect();
-        match others[..] {
-            [] => Wait { what: format!("{what}, and nobody has the other end"), on: For::Nobody },
-            [only] if only == me.tgid => Wait { what: format!("{what}, which only it can {does} itself"), on: For::Process(only) },
-            [only] => Wait { what: format!("{what}, which only {} can {does}", names[0]), on: For::Process(only) },
-            _ => Wait { what: format!("{what}, which {} can {does}", list(&names)), on: For::Open },
-        }
+        let what = match others[..] {
+            [] => return Wait::new(format!("{what}, and nobody has the other end"), For::Nobody),
+            [only] if only == me.tgid => format!("{what}, which only it can {does} itself"),
+            [_] => format!("{what}, which only {} can {does}", names[0]),
+            _ => format!("{what}, which {} can {does}", list(&names)),
+        };
+        Wait::new(what, For::Processes(others))
     }
 }
 
@@ -133,8 +144,8 @@ impl Kernel {
     /// What a thread that sleeps in `call` waits for.
     fn wait_of(&self, every: &Everybody, process: &Task, threads: &[Task], thread: &Task, call: &str, registers: &Registers) -> Result<Option<Wait>> {
         let words = match self.arch {
-            Arch::Arm64 => [registers.first, registers.general[1], registers.general[2]],
-            Arch::X86_64 => [registers.general[14], registers.general[13], registers.general[12]],
+            Arch::Arm64 => [registers.first, registers.general[1], registers.general[2], registers.general[3]],
+            Arch::X86_64 => [registers.general[14], registers.general[13], registers.general[12], registers.general[7]],
         };
         Ok(match call {
             "futex" => Some(self.futex(every, process, threads, thread, words)?),
@@ -147,8 +158,8 @@ impl Kernel {
                 let names: Vec<String> = children.iter().map(|pid| every.name(*pid)).collect();
                 match children[..] {
                     [] => None,
-                    [only] => Some(Wait { what: format!("for its child {} to end", names[0]), on: For::Process(only) }),
-                    _ => Some(Wait { what: format!("for one of its children {} to end", list(&names)), on: For::Open }),
+                    [_] => Some(Wait::new(format!("for its child {} to end", names[0]), For::Processes(children))),
+                    _ => Some(Wait::new(format!("for one of its children {} to end", list(&names)), For::Processes(children))),
                 }
             }
             "read" | "readv" | "recvfrom" | "recvmsg" => self.other_end(every, process, words[0], true)?,
@@ -160,20 +171,25 @@ impl Kernel {
         })
     }
 
-    fn futex(&self, every: &Everybody, process: &Task, threads: &[Task], thread: &Task, [word, how, _]: [u64; 3]) -> Result<Wait> {
+    fn futex(&self, every: &Everybody, process: &Task, threads: &[Task], thread: &Task, [word, how, _, until]: [u64; 4]) -> Result<Wait> {
+        let wait = self.futex_word(every, process, threads, thread, word, how)?;
+        Ok(if until == 0 { wait } else { Wait { what: format!("{}, for a time", wait.what), ends: true, ..wait } })
+    }
+
+    fn futex_word(&self, every: &Everybody, process: &Task, threads: &[Task], thread: &Task, word: u64, how: u64) -> Result<Wait> {
         let tables = self.tables_of(process.mm)?;
         let mut mutex = [0; 20];
         let whole = self.read_in(tables, word, &mut mutex).is_ok();
         if let Some(owner) = whole.then(|| owner_of(&mutex, how)).flatten() {
             let held = format!("for the lock at {word:#x}");
             return Ok(match threads.iter().find(|t| t.inside == owner) {
-                Some(held_by) if held_by.pid == thread.pid => Wait { what: format!("{held}, which it holds itself"), on: For::Itself },
-                Some(held_by) => Wait { what: format!("{held}, held by {} ({})", held_by.name, held_by.pid), on: For::Thread(held_by.pid) },
+                Some(held_by) if held_by.pid == thread.pid => Wait::new(format!("{held}, which it holds itself"), For::Itself),
+                Some(held_by) => Wait::new(format!("{held}, held by {} ({})", held_by.name, held_by.pid), For::Thread(held_by.pid)),
                 None => {
                     // a fork takes along one thread and every lock, also those that other threads held
                     let forked = every.process(process.parent).filter(|(_, threads)| threads.iter().any(|t| t.inside == owner));
                     let from = forked.map_or("a thread that is gone".into(), |(parent, _)| format!("a thread of {} ({}), which it was forked from while that thread held it", parent.name, parent.pid));
-                    Wait { what: format!("{held}, held by {from}"), on: For::Nobody }
+                    Wait::new(format!("{held}, held by {from}"), For::Nobody)
                 }
             });
         }
@@ -182,9 +198,11 @@ impl Kernel {
         const PRIVATE: u64 = 128;
         let near = |t: &&Task| t.pid != thread.pid && self.registers(t).is_ok_and(|r| r.thread_pointer.abs_diff(word) < 4096);
         if let Some(ends) = threads.iter().filter(|_| how & PRIVATE == 0).find(near) {
-            return Ok(Wait { what: format!("for {} ({}) to end", ends.name, ends.pid), on: For::Thread(ends.pid) });
+            return Ok(Wait::new(format!("for {} ({}) to end", ends.name, ends.pid), For::Thread(ends.pid)));
         }
-        Ok(Wait { what: format!("on the word at {word:#x}"), on: For::Open })
+        // one that is not shared with other processes is for the threads of this one to change
+        let on = if how & PRIVATE != 0 { For::Processes(vec![process.pid]) } else { For::Unknown };
+        Ok(Wait { vague: true, ..Wait::new(format!("on the word at {word:#x}"), on) })
     }
 
     /// Who can end a wait to read from an open file, or to write to it.
@@ -210,7 +228,9 @@ impl Kernel {
                 let kind = if family == 1 { "unix socket" } else { "connection" };
                 let what = if reading { format!("to read from a {kind}, where nothing came") } else { format!("to write to a {kind}, which is full") };
                 // one that leads out of the machine has nobody here
-                every.sockets.get(&peer).map(|holders| every.one_of(process, holders, what, if reading { "write to" } else { "read from" }))
+                let (time, _) = self.at("sock", if reading { "sk_rcvtimeo" } else { "sk_sndtimeo" })?;
+                let ends = self.u64(sock + time)? < i64::MAX as u64;
+                every.sockets.get(&peer).map(|holders| Wait { ends, ..every.one_of(process, holders, what, if reading { "write to" } else { "read from" }) })
             }
             _ => None,
         })
@@ -230,8 +250,9 @@ impl Kernel {
         let names: Vec<String> = holders.iter().map(|pid| every.name(*pid)).collect();
         Ok(match holders[..] {
             [] => None,
-            [only] => Some(Wait { what: format!("for the lock of {path}, held by {}", names[0]), on: For::Process(only) }),
-            _ => Some(Wait { what: format!("for the lock of {path}, held by {}", list(&names)), on: For::Open }),
+            [only] => Some(Wait::new(format!("for the lock of {path}, held by {}", names[0]), For::Processes(vec![only]))),
+            // all of them would have to let go
+            _ => Some(Wait::new(format!("for the lock of {path}, held by {}", list(&names)), For::Unknown)),
         })
     }
 
@@ -251,61 +272,87 @@ impl Kernel {
             })
             .collect()
     }
+}
 
-    /// Everything in the machine that waits and will never be done waiting: each a chain, in order.
-    pub fn stuck<'a>(&self, all: &'a HashMap<u32, Vec<Thread>>) -> Vec<Vec<&'a Thread>> {
-        let mut told = HashSet::new();
-        let mut found = Vec::new();
-        let mut first: Vec<&Thread> = all.values().flatten().collect();
-        first.sort_by_key(|thread| thread.task.pid);
-        for thread in first {
-            let Some(chain) = chain(thread, all) else { continue };
-            // the same ring from another of its threads is the same news
-            let mut who: Vec<u32> = chain.iter().map(|t| t.task.pid).collect();
-            who.sort_unstable();
-            if told.insert(who) {
-                found.push(chain);
-            }
+/// Something in the machine that will never go on by itself.
+pub struct Stuck<'a> {
+    /// The threads that wait for each other, in order, or the one that waits for nobody or itself.
+    pub ring: Vec<&'a Thread>,
+    /// How many more wait for one of these, or for one that does.
+    pub behind: usize,
+}
+
+/// Every thread that is stuck for good. At first all are that wait for somebody known, with no time to run out. Then
+/// each that could still be helped by one that is not among them is taken out, until none is.
+fn never(all: &HashMap<u32, Vec<Thread>>) -> HashSet<u32> {
+    fn waits(thread: &Thread) -> Option<&Wait> {
+        thread.wait.as_ref().filter(|wait| !wait.ends && wait.on != For::Unknown)
+    }
+    let mut never: HashSet<u32> = all.values().flatten().filter(|t| waits(t).is_some()).map(|t| t.task.pid).collect();
+    loop {
+        let helped: Vec<u32> = all
+            .values()
+            .flatten()
+            .filter(|thread| never.contains(&thread.task.pid))
+            .filter(|thread| match waits(thread).map(|wait| &wait.on) {
+                Some(For::Thread(pid)) => !never.contains(pid),
+                // a thread that has ended does nothing any more
+                Some(For::Processes(pids)) => pids.iter().filter_map(|pid| all.get(pid)).flatten().any(|t| !matches!(t.task.state, 'Z' | 'X') && !never.contains(&t.task.pid)),
+                _ => false,
+            })
+            .map(|thread| thread.task.pid)
+            .collect();
+        if helped.is_empty() {
+            return never;
         }
-        found
+        never.retain(|pid| !helped.contains(pid));
     }
 }
 
-/// From a thread on to those it waits for, until it comes back to the first, or to somebody who will never come.
-fn chain<'a>(first: &'a Thread, all: &'a HashMap<u32, Vec<Thread>>) -> Option<Vec<&'a Thread>> {
-    fn follow<'a>(path: &mut Vec<&'a Thread>, all: &'a HashMap<u32, Vec<Thread>>) -> bool {
-        let last = path[path.len() - 1];
-        let Some(wait) = &last.wait else { return false };
-        let next: Vec<&Thread> = match wait.on {
-            For::Itself | For::Nobody => return path.len() == 1,
-            For::Open => return false,
-            For::Thread(pid) => all.values().flatten().filter(|t| t.task.pid == pid).collect(),
-            For::Process(pid) => {
-                let threads = all.get(&pid).map_or(&[][..], Vec::as_slice);
-                // a process of which one thread can still go on may yet do it
-                if threads.iter().any(|t| t.wait.is_none()) {
-                    return false;
+/// What is stuck, each piece once, and how many wait behind it.
+pub fn stuck(all: &HashMap<u32, Vec<Thread>>) -> Vec<Stuck<'_>> {
+    let never = never(all);
+    let threads: HashMap<u32, &Thread> = all.values().flatten().map(|t| (t.task.pid, t)).collect();
+    // from each to one that it waits for: itself where it could be, and else one of which more is known than where it is
+    let next = |thread: &Thread| -> Option<u32> {
+        match &thread.wait.as_ref()?.on {
+            For::Thread(pid) => Some(*pid),
+            For::Processes(pids) => {
+                let among = pids.iter().filter_map(|pid| all.get(pid)).flatten().filter(|t| never.contains(&t.task.pid));
+                among.min_by_key(|t| (t.wait.as_ref().is_none_or(|w| w.vague), t.task.pid != thread.task.pid, t.task.pid)).map(|t| t.task.pid)
+            }
+            _ => None,
+        }
+    };
+    let mut found: Vec<(Vec<u32>, usize)> = Vec::new();
+    let mut ends: HashMap<u32, usize> = HashMap::new();
+    let mut order: Vec<u32> = never.iter().copied().collect();
+    order.sort_unstable();
+    for first in order {
+        let (mut path, mut at) = (Vec::new(), first);
+        let end = loop {
+            if let Some(end) = ends.get(&at) {
+                break *end;
+            }
+            if let Some(from) = path.iter().position(|pid| *pid == at) {
+                found.push((path[from..].to_vec(), 0));
+                break found.len() - 1;
+            }
+            path.push(at);
+            match next(threads[&at]) {
+                Some(to) => at = to,
+                None => {
+                    found.push((vec![at], 0));
+                    break found.len() - 1;
                 }
-                threads.iter().collect()
             }
         };
-        next.into_iter().any(|thread| {
-            if thread.task.pid == path[0].task.pid {
-                return true;
-            }
-            if path.len() > 64 || path.iter().any(|t| t.task.pid == thread.task.pid) {
-                return false;
-            }
-            path.push(thread);
-            let ends = follow(path, all);
-            if !ends {
-                path.pop();
-            }
-            ends
-        })
+        for pid in path {
+            ends.insert(pid, end);
+            found[end].1 += usize::from(!found[end].0.contains(&pid));
+        }
     }
-    let mut path = vec![first];
-    follow(&mut path, all).then_some(path)
+    found.into_iter().map(|(ring, behind)| Stuck { ring: ring.iter().map(|pid| threads[pid]).collect(), behind }).collect()
 }
 
 /// Who holds the lock that a thread sleeps on, where what it sleeps on is a mutex of glibc's (struct
@@ -343,34 +390,44 @@ mod tests {
 
     fn thread(pid: u32, tgid: u32, on: Option<For>) -> Thread {
         let task = Task { at: 0, pid, tgid, parent: 1, name: format!("t{pid}"), state: 'S', uid: 0, started: 0, mm: 1, inside: pid };
-        Thread { task, processor: None, call: None, wait: on.map(|on| Wait { what: String::new(), on }) }
+        Thread { task, processor: None, call: None, wait: on.map(|on| Wait::new(String::new(), on)) }
     }
 
-    fn told(all: Vec<Thread>) -> impl Fn(u32) -> Option<Vec<u32>> {
-        let mut machine: HashMap<u32, Vec<Thread>> = HashMap::new();
-        all.into_iter().for_each(|t| machine.entry(t.task.tgid).or_default().push(t));
-        move |pid| chain(machine.values().flatten().find(|t| t.task.pid == pid).expect("a thread"), &machine).map(|c| c.iter().map(|t| t.task.pid).collect())
-    }
-
-    #[test]
-    fn a_ring_is_told_from_a_queue() {
-        let ring = told(vec![thread(1, 1, Some(For::Thread(2))), thread(2, 1, Some(For::Thread(3))), thread(3, 1, Some(For::Thread(2)))]);
-        assert_eq!((ring(2), ring(3)), (Some(vec![2, 3]), Some(vec![3, 2])));
-        assert_eq!(ring(1), None, "one that waits for the ring is not of it");
+    fn told(threads: Vec<Thread>) -> Vec<(Vec<u32>, usize)> {
+        let mut all: HashMap<u32, Vec<Thread>> = HashMap::new();
+        threads.into_iter().for_each(|t| all.entry(t.task.tgid).or_default().push(t));
+        stuck(&all).iter().map(|s| (s.ring.iter().map(|t| t.task.pid).collect(), s.behind)).collect()
     }
 
     #[test]
-    fn a_process_that_can_still_go_on_is_not_stuck() {
-        let parent = || thread(10, 10, Some(For::Process(20)));
-        let stuck = told(vec![parent(), thread(20, 20, Some(For::Process(10)))]);
-        assert_eq!(stuck(10), Some(vec![10, 20]));
-        let not = told(vec![parent(), thread(20, 20, Some(For::Process(10))), thread(21, 20, None)]);
-        assert_eq!(not(10), None);
+    fn a_ring_is_told_once_with_who_waits_behind_it() {
+        let all = vec![thread(1, 1, Some(For::Thread(2))), thread(2, 1, Some(For::Thread(3))), thread(3, 1, Some(For::Thread(2))), thread(4, 1, Some(For::Thread(1)))];
+        assert_eq!(told(all), [(vec![2, 3], 2)]);
     }
 
     #[test]
-    fn a_wait_for_nobody_is_told_once_and_not_by_those_behind_it() {
-        let all = told(vec![thread(1, 1, Some(For::Nobody)), thread(2, 1, Some(For::Itself)), thread(3, 1, Some(For::Thread(1)))]);
-        assert_eq!((all(1), all(2), all(3)), (Some(vec![1]), Some(vec![2]), None));
+    fn who_can_still_be_helped_is_not_stuck() {
+        let parent = || thread(10, 10, Some(For::Processes(vec![20])));
+        assert_eq!(told(vec![parent(), thread(20, 20, Some(For::Processes(vec![10])))]), [(vec![10, 20], 0)]);
+        // another thread of the child is free
+        assert_eq!(told(vec![parent(), thread(20, 20, Some(For::Processes(vec![10]))), thread(21, 20, None)]), []);
+        // one of two would do, and one of them is free
+        assert_eq!(told(vec![thread(1, 1, Some(For::Processes(vec![2, 3]))), thread(2, 2, Some(For::Processes(vec![1]))), thread(3, 3, None)]), []);
+        // the time of one of the two runs out
+        let mut ends = thread(20, 20, Some(For::Processes(vec![10])));
+        ends.wait.as_mut().expect("a wait").ends = true;
+        assert_eq!(told(vec![parent(), ends]), []);
+        // nobody knows who wakes it
+        assert_eq!(told(vec![parent(), thread(20, 20, Some(For::Unknown))]), []);
+    }
+
+    #[test]
+    fn who_waits_for_nobody_or_itself_is_a_piece_of_its_own() {
+        let all = vec![thread(1, 1, Some(For::Nobody)), thread(2, 1, Some(For::Itself)), thread(3, 1, Some(For::Thread(1)))];
+        assert_eq!(told(all), [(vec![1], 1), (vec![2], 0)]);
+        // a writer to a pipe that only its own process reads, with a thread of it that has ended
+        let mut gone = thread(6, 5, None);
+        gone.task.state = 'Z';
+        assert_eq!(told(vec![thread(5, 5, Some(For::Processes(vec![5]))), gone]), [(vec![5], 0)]);
     }
 }

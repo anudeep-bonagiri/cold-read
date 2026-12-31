@@ -18,6 +18,7 @@ one() {
   (timeout 400 vx machine exec "$m" -- /tmp/run > "$out/run.txt" 2>&1; echo "ended with $?" >> "$out/run.txt") &
   sleep "$settle"
   timeout 8 vx machine exec "$m" -- true >/dev/null 2>&1 && echo yes > "$out/answers" || echo no > "$out/answers"
+  timeout 8 vx machine exec "$m" -- sh -c 'cat /tmp/*.log' > "$out/logs" 2>/dev/null || true
   p=$(vx machine capture "$m" --json | jq -r .id); vx point wait "$p" >/dev/null 2>&1
   local from; from=$(date +%s%N)
   sudo "$bin" --point "$p" why > "$out/cold.txt" 2>&1; echo $((($(date +%s%N) - from) / 1000000)) > "$out/ms"

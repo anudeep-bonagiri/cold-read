@@ -332,15 +332,20 @@ fn main() -> Result<()> {
                     println!("{:>24} {name}+{into:#x}", "");
                 }
             }
-            let mut found = kernel.stuck(&all);
-            found.retain(|chain| chain.iter().any(|t| pids.contains(&t.task.tgid)));
-            for chain in &found {
-                let ring = matches!(chain[chain.len() - 1].wait.as_ref().map(|w| &w.on), Some(stuck::For::Thread(_) | stuck::For::Process(_)));
-                let steps: Vec<String> = chain.iter().map(|t| format!("{} ({}) waits {}", t.task.name, t.task.pid, t.wait.as_ref().map_or("", |w| &w.what))).collect();
-                println!("stuck for good: {}{}", steps.join("; "), if ring && chain.len() > 1 { ". Each waits for the next, and the last for the first" } else { "" });
+            let mut found = stuck::stuck(&all);
+            found.retain(|stuck| stuck.ring.iter().any(|t| pids.contains(&t.task.tgid)));
+            for stuck in &found {
+                let steps: Vec<String> = stuck.ring.iter().map(|t| format!("{} ({}) waits {}", t.task.name, t.task.pid, t.wait.as_ref().map_or("", |w| &w.what))).collect();
+                let ring = if steps.len() > 1 { ". Each waits for the next, and the last for the first" } else { "" };
+                let behind = match stuck.behind {
+                    0 => String::new(),
+                    1 => ". One more thread waits behind".into(),
+                    n => format!(". {n} more threads wait behind"),
+                };
+                println!("stuck for good: {}{ring}{behind}", steps.join("; "));
             }
             if pid.is_none() && found.is_empty() {
-                println!("nothing waits for something that can never come, as far as can be seen from the kernel and glibc's locks");
+                println!("nothing is stuck for good, as far as the kernel and glibc's locks say who waits for whom");
             }
         }
         Command::Check => {
