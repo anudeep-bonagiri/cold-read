@@ -3,7 +3,7 @@
 # Needs: KVM, a kernel of 6.17 or later, passwordless sudo, about 25 GB free.
 #   scripts/cluster.sh [VERSION]      then:  . ~/virtax-one/env
 set -euo pipefail
-VERSION=${1:-0.1.28}
+VERSION=${1:-0.1.29}
 sudo -n true
 [ -e /dev/kvm ] || { echo "no /dev/kvm on this machine" >&2; exit 1; }
 mkdir -p ~/virtax-one ~/.ssh && cd ~/virtax-one
