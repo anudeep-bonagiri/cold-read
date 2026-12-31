@@ -14,6 +14,15 @@ jobs:
           [ -f profiles/6.18.66-x86-64.btf ] || profiles/make.sh ~/virtax-src ~/kernel
       - uses: actions/upload-artifact@v4
         with: {name: types, path: profiles/*.btf}
+      - run: cargo test --release
       - run: cargo build --release
       - run: scripts/cluster.sh
       - run: . ~/virtax-one/env; tests/live.sh target/release/cold-read
+      - run: . ~/virtax-one/env; tests/full-vm.sh target/release/cold-read
+        if: always()
+      - name: a small copy for the offline test
+        if: always()
+        run: . ~/virtax-one/env; . ~/virtax-one/test; sudo target/release/cold-read --point $point copy --small -o shop-x86-64.mem; sudo chmod 644 shop-x86-64.mem
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: shop-x86-64, path: shop-x86-64.mem}

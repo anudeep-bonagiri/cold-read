@@ -126,7 +126,8 @@ impl Kernel {
         let names_at = at("kallsyms_names")?;
         let room = (at("kallsyms_token_table")?.saturating_sub(names_at) as usize).min(names.len());
         self.read(names_at, &mut names[..room])?;
-        let (mut here, mut symbols, mut sorted) = (0, HashMap::with_capacity(count), Vec::with_capacity(count));
+        let mut here = 0;
+        let mut words = Vec::with_capacity(count);
         for i in 0..count {
             let mut length = *names.get(here).context("the names end too early")? as usize;
             here += 1;
@@ -136,16 +137,25 @@ impl Kernel {
             }
             let word: Vec<u8> = names.get(here..here + length).context("the names end too early")?.iter().flat_map(|t| tokens[*t as usize].iter().copied()).collect();
             here += length;
-            let address = base.wrapping_add(u64::from(u32::from_le_bytes(offsets[i * 4..i * 4 + 4].try_into()?)));
             // the first letter is the symbol's kind, as nm says it
             let name = String::from_utf8_lossy(word.get(1..).unwrap_or(&[])).into_owned();
-            symbols.entry(name.clone()).or_insert(address);
-            sorted.push((address, name));
+            words.push((u32::from_le_bytes(offsets[i * 4..i * 4 + 4].try_into()?), name));
         }
-        sorted.sort();
-        // read by one way and by another: a table read wrong does not agree with what the kernel says of itself
+        // An x86-64 kernel before 6.15 has addresses that are not relative (those of one processor's own data) among
+        // the others, and tells them apart by the sign. Which way is right is seen from _stext, which the kernel
+        // says a second time: a table read wrong does not agree with it.
+        let plain = |offset: u32| base.wrapping_add(u64::from(offset));
+        let signed = |offset: u32| if offset as i32 >= 0 { u64::from(offset) } else { base.wrapping_sub(1).wrapping_sub(offset as i32 as i64 as u64) };
         let stext = at("_stext")?;
-        ensure!(symbols.get("_stext") == Some(&stext), "the symbol table does not agree with the kernel on _stext");
+        let first = words.iter().find(|(_, name)| name == "_stext").context("the symbol table has no _stext")?.0;
+        let address: &dyn Fn(u32) -> u64 = if plain(first) == stext { &plain } else { &signed };
+        ensure!(address(first) == stext, "the symbol table does not agree with the kernel on _stext");
+        let mut sorted: Vec<(u64, String)> = words.into_iter().map(|(offset, name)| (address(offset), name)).collect();
+        sorted.sort();
+        let mut symbols = HashMap::with_capacity(count);
+        for (address, name) in &sorted {
+            symbols.entry(name.clone()).or_insert(*address);
+        }
         (self.symbols, self.sorted) = (symbols, sorted);
         Ok(())
     }

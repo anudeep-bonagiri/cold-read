@@ -130,10 +130,11 @@ impl Kernel {
     /// What each processor was at.
     pub fn current(&self) -> Result<Vec<u64>> {
         let offsets = self.symbol("__per_cpu_offset")?;
-        let own = self.symbol(match self.arch {
-            Arch::Arm64 => "__entry_task",
-            Arch::X86_64 => "current_task",
-        })?;
+        let own = match self.arch {
+            Arch::Arm64 => self.symbol("__entry_task")?,
+            // 6.2 to 6.14 keep it first in a struct of what a processor needs most
+            Arch::X86_64 => self.symbol("current_task").or_else(|_| self.symbol("pcpu_hot"))?,
+        };
         let count = self.u32(self.symbol("nr_cpu_ids")?).context("the number of processors")?.min(4096);
         (0..u64::from(count)).map(|cpu| Ok(self.u64(self.u64(offsets + cpu * 8)?.wrapping_add(own)).unwrap_or(0))).collect()
     }

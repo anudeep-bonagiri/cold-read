@@ -81,8 +81,10 @@ impl Kernel {
     }
 
     fn floating(&self, thread: &Task) -> Result<Vec<u8>> {
-        let fpu = thread.at + self.types.size("task_struct")?;
-        let state = self.get(fpu, "fpu", "fpstate")?;
+        let state = match self.get(thread.at, "task_struct", "thread.fpu.fpstate") {
+            Ok(state) => state,
+            Err(_) => self.get(thread.at + self.types.size("task_struct")?, "fpu", "fpstate")?,
+        };
         let mut raw = vec![0; 512];
         self.read(state + self.at("fpstate", "regs")?.0, &mut raw)?;
         Ok(raw)

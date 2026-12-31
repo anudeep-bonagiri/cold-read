@@ -101,7 +101,7 @@ enum Command {
 }
 
 fn open(of: &Of) -> Result<Kernel> {
-    let mut state = None;
+    let state;
     let memory = match (&of.file, &of.point, &of.machine) {
         (Some(file), ..) => {
             let (memory, held) = Memory::of_file(file)?;
