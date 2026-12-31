@@ -14,6 +14,7 @@ use crate::memory::{PAGE, Stream};
 use crate::wire;
 
 const RECORD: &str = "/var/lib/virtax/worker/state.rows";
+const SEGMENT: u64 = 64 << 20;
 
 pub struct Point {
     pub id: String,
@@ -113,11 +114,14 @@ impl Record {
     /// StoredLayerName { disk = 1, memory = 2, state = 3 }
     fn stream(&self, kind: u32, name: &str) -> Result<Stream> {
         let is = |layer: &[u8]| wire::text(layer, kind) == name;
-        let rows = self.rows("segments")?;
-        let places = rows.iter().filter(|row| is(wire::bytes(wire::bytes(row, 5), 1)) || is(wire::bytes(wire::bytes(row, 4), 2)));
         let (mut pool, mut segments) = (None, Vec::new());
-        for row in places {
-            let (on, at) = (wire::text(row, 1), wire::number(row, 2));
+        let rows = self.rows("segments")?;
+        // a row is a run of segments that lie side by side: the form it is written in, how many they are in eight
+        // bytes with the larger end first, and the record of the first (cluster/src/state/keeper/places.rs)
+        ensure!(rows.iter().all(|row| row.first() == Some(&1)), "the worker's record keeps the pool's places in a form this does not know");
+        let runs = rows.iter().filter_map(|row| Some((u64::from_be_bytes(row.get(1..9)?.try_into().ok()?), row.get(9..)?)));
+        let runs = runs.filter(|(_, row)| is(wire::bytes(wire::bytes(row, 5), 1)) || is(wire::bytes(wire::bytes(row, 4), 2)));
+        for (on, at) in runs.flat_map(|(count, row)| (0..count.min(1 << 24)).map(move |i| (wire::text(row, 1), wire::number(row, 2) + i * SEGMENT))) {
             if pool.is_none() {
                 let path = pools()?.remove(&on).with_context(|| format!("it is in the pool {on}, which is not a file or a disk of this worker"))?;
                 pool = Some(fs::File::open(&path).with_context(|| format!("cannot open the pool {path}"))?);

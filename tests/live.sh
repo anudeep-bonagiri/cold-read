@@ -75,10 +75,12 @@ p=$(freeze "$m"); read_it dmesg > dmesg.txt
 has "its log has the panic" "Kernel panic - not syncing: sysrq triggered crash" dmesg.txt; has "and who caused it" "Comm: sh" dmesg.txt
 read_it ps > ps.txt; has "its processes are still listed" "sleep infinity" ps.txt
 
-echo "--- a point whose machine is gone: its memory is only in the pool"
-p=$point; before=$(read_it ps --threads); layer=$(sudo jq -r --arg m "$(read_it points | awk -v p="$p" '$1 == p {print $3}' | tr -d ,)" '.[$m].regions[0].under[0]' /var/lib/virtax/worker/held.json)
+echo "--- the same point out of the pool, and after its machine is gone"
+p=$point; before=$(read_it ps --threads)
+read_it copy -o here.mem >/dev/null; read_it --pool copy -o pool.mem >/dev/null
+if cmp -s here.mem pool.mem; then ok "every page the worker holds is the same in the pool ($(($(stat -c %s here.mem) >> 20)) MiB)"; else bad "the pool's pages"; fi
 for old in $(vx machine list --json | jq -r '.machines[] | select(.name | startswith("cold-read-")) | .id'); do vx machine stop "$old" >/dev/null 2>&1 || true; vx machine remove "$old" >/dev/null 2>&1 || true; done
-for _ in $(seq 30); do sudo grep -q "$layer" /var/lib/virtax/worker/held.json || break; sleep 1; done; sleep 2
+sleep 3
 if [ "$before" = "$(read_it ps --threads)" ]; then ok "the same processes are read from it"; else bad "the same processes"; fi
 read_it why "$shop" > why.txt; has "and the same deadlock" "deadlock: " why.txt
 echo "$fails failed"; exit "$fails"
