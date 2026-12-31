@@ -35,6 +35,11 @@ const STACK: u64 = 16384;
 impl Kernel {
     /// Where the kernel put a thread's registers when it came in from its program: the top of its kernel stack.
     pub fn registers(&self, thread: &Task) -> Result<Registers> {
+        if let (Some(state), Some(processor)) = (&self.state, self.on_processor(thread)?) {
+            if let Some(held) = crate::processor::registers(state, processor, self.arch) {
+                return Ok(held);
+            }
+        }
         let stack = self.get(thread.at, "task_struct", "stack")?;
         let size = self.types.size("pt_regs")?;
         let mut at = stack + STACK - size;
@@ -180,12 +185,12 @@ impl Kernel {
         self.translate(tables, page).is_some() || self.user_page(tables, area, page).is_some()
     }
 
-    /// NT_PRSTATUS: who the thread is, and its registers. Its numbers are those of the machine's kernel.
+    /// NT_PRSTATUS: who the thread is, and its registers. Its numbers are those of its own pid namespace, as in a core
+    /// file the kernel writes: they are what the program's own memory calls its threads by.
     fn status(&self, process: &Task, thread: &Task, registers: &Registers) -> Vec<u8> {
         let mut raw = vec![0; 112];
-        raw[32..36].copy_from_slice(&thread.pid.to_le_bytes());
-        raw[36..40].copy_from_slice(&process.parent.to_le_bytes());
-        raw[40..44].copy_from_slice(&process.pid.to_le_bytes());
+        raw[32..36].copy_from_slice(&thread.inside.to_le_bytes());
+        raw[40..44].copy_from_slice(&process.inside.to_le_bytes());
         for word in &registers.general {
             raw.extend(word.to_le_bytes());
         }
@@ -198,8 +203,7 @@ impl Kernel {
         raw[1] = process.state as u8;
         raw[2] = u8::from(process.state == 'Z');
         raw[16..20].copy_from_slice(&process.uid.to_le_bytes());
-        raw[24..28].copy_from_slice(&process.pid.to_le_bytes());
-        raw[28..32].copy_from_slice(&process.parent.to_le_bytes());
+        raw[24..28].copy_from_slice(&process.inside.to_le_bytes());
         let name = process.name.as_bytes();
         raw[40..40 + name.len().min(15)].copy_from_slice(&name[..name.len().min(15)]);
         let command = self.command(process).unwrap_or_default().join(" ");

@@ -1,0 +1,60 @@
+//! What the machine's processors held at the capture, from the state virtax keeps beside a point's memory.
+//!
+//! A thread that was on a processor then has its registers nowhere in memory: what its kernel stack says is from the
+//! last time it entered the kernel, which for a program that only counts may be long before.
+
+use crate::core::Registers;
+use crate::kernel::Arch;
+use crate::wire;
+
+/// worker/vmm/proto/virtax/vmm/saved.proto: State { processors = 4 }
+pub fn registers(state: &[u8], processor: usize, arch: Arch) -> Option<Registers> {
+    let held = wire::all(state, 4).nth(processor)?;
+    match arch {
+        Arch::Arm64 => arm64(held),
+        Arch::X86_64 => x86_64(held),
+    }
+}
+
+/// Processor { registers = 12: Register { id = 1, value = 2 } }, by the numbers KVM gives them
+/// (Documentation/virt/kvm/api.rst): the core ones by where they are in struct kvm_regs, in steps of 4 bytes.
+fn arm64(held: &[u8]) -> Option<Registers> {
+    const CORE: u64 = 0x6000_0000_0010_0000;
+    const U64: u64 = 0x0030_0000_0000_0000;
+    const U128: u64 = 0x0040_0000_0000_0000;
+    const U32: u64 = 0x0020_0000_0000_0000;
+    const TPIDR_EL0: u64 = 0x6030_0000_0013_de82;
+    let find = |id: u64| wire::all(held, 12).find(|r| wire::number(r, 1) == id).map(|r| wire::bytes(r, 2));
+    let word = |id: u64| find(id).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
+    let general: Vec<u64> = (0..34).map(|i| word(CORE | U64 | i * 2)).collect::<Option<_>>()?;
+    if general[33] & 0xf != 0 {
+        return None; // it was in the kernel: its program's registers are on the kernel stack after all
+    }
+    const FLOATING: u64 = 336 / 4;
+    let mut floating = Vec::with_capacity(528);
+    for i in 0..32 {
+        floating.extend(find(CORE | U128 | FLOATING + i * 4).unwrap_or(&[0; 16]));
+    }
+    for i in 0..2 {
+        floating.extend(find(CORE | U32 | FLOATING + 128 + i).unwrap_or(&[0; 4]));
+    }
+    floating.resize(528, 0);
+    Some(Registers { first: general[0], general, call: -1, floating: Some(floating), thread_pointer: word(TPIDR_EL0).unwrap_or(0) })
+}
+
+/// Processor { regs = 3: struct kvm_regs, sregs = 4: struct kvm_sregs, xsave = 5 }
+fn x86_64(held: &[u8]) -> Option<Registers> {
+    let word = |raw: &[u8], at: usize| raw.get(at..at + 8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
+    let regs: Vec<u64> = (0..18).map(|i| word(wire::bytes(held, 3), i * 8)).collect::<Option<_>>()?;
+    let sregs = wire::bytes(held, 4);
+    // eight segments of 24 bytes: base, limit, selector
+    let segment = |i: usize| Some((word(sregs, i * 24)?, u64::from(u16::from_le_bytes(sregs.get(i * 24 + 12..i * 24 + 14)?.try_into().ok()?))));
+    let (cs, ds, es, fs, gs, ss) = (segment(0)?, segment(1)?, segment(2)?, segment(3)?, segment(4)?, segment(5)?);
+    if cs.1 & 3 != 3 {
+        return None;
+    }
+    let [ax, bx, cx, dx, si, di, sp, bp, r8, r9, r10, r11, r12, r13, r14, r15, ip, flags] = regs[..].try_into().ok()?;
+    let general = vec![r15, r14, r13, r12, bp, bx, r11, r10, r9, r8, ax, cx, dx, si, di, u64::MAX, ip, cs.1, flags, sp, ss.1, fs.0, gs.0, ds.1, es.1, fs.1, gs.1];
+    let floating = wire::bytes(held, 5).get(..512).map(<[u8]>::to_vec);
+    Some(Registers { first: di, general, call: -1, floating, thread_pointer: fs.0 })
+}

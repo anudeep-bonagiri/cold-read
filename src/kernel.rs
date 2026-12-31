@@ -16,6 +16,8 @@ pub enum Arch {
 
 pub struct Kernel {
     pub memory: Memory,
+    /// What virtax saved of the machine's processors, where it is known.
+    pub state: Option<Vec<u8>>,
     pub arch: Arch,
     pub release: String,
     pub types: Btf,
@@ -66,7 +68,7 @@ impl Kernel {
         };
         memory.stretches = stretches;
         let mut kernel = Self {
-            memory, arch, release, info, levels, tables: root,
+            memory, state: None, arch, release, info, levels, tables: root,
             types: Btf::parse(&[&[0x9f, 0xeb, 1, 0, 24, 0, 0, 0][..], &[0; 24]].concat())?,
             symbols: HashMap::new(), sorted: Vec::new(), pages: RefCell::default(), fields: RefCell::default(),
         };
@@ -169,6 +171,11 @@ impl Kernel {
         let next = self.sorted.partition_point(|(at, _)| *at <= address);
         let (at, name) = self.sorted.get(next.checked_sub(1)?)?;
         (address - at < 1 << 20).then_some((name.as_str(), address - at))
+    }
+
+    /// Where the next symbol after an address is.
+    pub fn name_after(&self, address: u64) -> Option<u64> {
+        self.sorted.get(self.sorted.partition_point(|(at, _)| *at <= address)).map(|(at, _)| *at)
     }
 
     // ---- addresses ----

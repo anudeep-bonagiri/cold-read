@@ -1,10 +1,12 @@
 mod btf;
+mod check;
 mod core;
 mod kernel;
 mod log;
 mod memory;
 mod point;
 mod process;
+mod processor;
 mod stack;
 mod wire;
 
@@ -71,6 +73,8 @@ enum Command {
         #[arg(long)]
         stack: bool,
     },
+    /// Signs that the machine is not what it says it is
+    Check,
     /// The kernel's log
     Dmesg,
     /// Writes the program a process runs, out of memory, whether or not it is still on the disk
@@ -97,22 +101,26 @@ fn layers(machine: &str) -> Result<Vec<String>> {
 }
 
 fn open(of: &Of) -> Result<Kernel> {
+    let mut state = None;
     let memory = match (&of.file, &of.point, &of.machine) {
         (Some(file), ..) => Memory::of_file(file)?,
         (_, Some(point), _) => {
             let point = point::Record::open()?.point(point)?;
+            state = point.state;
             Memory::of_layers(&point.layers)?
         }
         (.., Some(machine)) => Memory::of_layers(&layers(machine)?)?,
         _ => anyhow::bail!("say what to read: --point ID, --machine ID or --file PATH"),
     };
-    Kernel::find(memory, |release, arch| match &of.types {
+    let mut kernel = Kernel::find(memory, |release, arch| match &of.types {
         Some(path) => Btf::parse(&std::fs::read(path)?),
         None => {
             let known = TYPES.iter().find(|(known, of, _)| *of == arch && release == *known);
             Btf::parse(known.with_context(|| format!("no type layouts for kernel {release}: give them with --types FILE"))?.2)
         }
-    })
+    })?;
+    kernel.state = state;
+    Ok(kernel)
 }
 
 fn main() -> Result<()> {
@@ -143,9 +151,6 @@ fn main() -> Result<()> {
                         println!("{:>6} {:>6} {:>6} {:>5} {}   {}", thread.pid, thread.inside, "", "", thread.state, thread.name);
                     }
                 }
-            }
-            for task in kernel.hidden()? {
-                println!("{:>6} is not on the kernel's list of processes, and it exists: {}", task.pid, task.name);
             }
         }
         Command::Maps { pid } => {
@@ -185,6 +190,11 @@ fn main() -> Result<()> {
                 let names: Vec<String> = ring.iter().map(|w| format!("{} ({})", w.thread.name, w.thread.pid)).collect();
                 println!("deadlock: {} and back", names.join(" waits for "));
             }
+        }
+        Command::Check => {
+            let found = kernel.check()?;
+            found.iter().for_each(|sign| println!("{sign}"));
+            println!("{} signs", found.len());
         }
         Command::Dmesg => {
             for (at, line) in kernel.log()? {
