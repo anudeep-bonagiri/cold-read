@@ -80,12 +80,14 @@ impl Record {
     /// Every point of the cluster with memory: its id and its machine's.
     pub fn points(&self) -> Result<Vec<Point>> {
         // cluster.proto: TakenHere { point = 1, of = 2: Taken { memory = 2: MemoryRegion { layers = 3 } }, machine = 3 }
+        // and model.proto: Point { id = 1, of = 2 }
+        let of: std::collections::HashMap<String, String> = self.rows("points")?.iter().map(|row| (wire::text(row, 1), wire::text(row, 2))).collect();
         Ok(self
             .rows("taken")?
             .iter()
             .map(|row| Point {
                 id: wire::text(row, 1),
-                machine: wire::text(row, 3),
+                machine: of.get(&wire::text(row, 1)).cloned().unwrap_or_default(),
                 layers: wire::all(wire::bytes(row, 2), 2).flat_map(|region| wire::all(region, 3)).map(|name| String::from_utf8_lossy(name).into_owned()).collect(),
                 state: None,
             })

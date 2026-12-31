@@ -1,9 +1,11 @@
 mod btf;
 mod core;
 mod kernel;
+mod log;
 mod memory;
 mod point;
 mod process;
+mod stack;
 mod wire;
 
 use std::path::PathBuf;
@@ -62,6 +64,21 @@ enum Command {
     Maps { pid: u32 },
     /// A process's open files and sockets
     Files { pid: u32 },
+    /// What each thread of a process waits for, and who waits for whom
+    Why {
+        pid: u32,
+        /// And where it is in the kernel
+        #[arg(long)]
+        stack: bool,
+    },
+    /// The kernel's log
+    Dmesg,
+    /// Writes the program a process runs, out of memory, whether or not it is still on the disk
+    Recover {
+        pid: u32,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// The call into the kernel each of a process's threads is in
     Calls { pid: u32 },
     /// Writes a core file of a process, for gdb and any other tool that reads one
@@ -84,7 +101,6 @@ fn open(of: &Of) -> Result<Kernel> {
         (Some(file), ..) => Memory::of_file(file)?,
         (_, Some(point), _) => {
             let point = point::Record::open()?.point(point)?;
-            eprintln!("state: {:?} bytes, machine {}", point.state.as_ref().map(Vec::len), point.machine);
             Memory::of_layers(&point.layers)?
         }
         (.., Some(machine)) => Memory::of_layers(&layers(machine)?)?,
@@ -143,6 +159,43 @@ fn main() -> Result<()> {
             for open in kernel.files(&one(pid)?)? {
                 println!("{:>4}  {}", open.number, open.what);
             }
+        }
+        Command::Why { pid, stack } => {
+            let process = one(pid)?;
+            let waiting = kernel.why(&process)?;
+            let name = |pid: u32| waiting.iter().find(|w| w.thread.pid == pid).map_or(String::new(), |w| w.thread.name.clone());
+            for one in &waiting {
+                let what = match (&one.processor, &one.call) {
+                    (Some(cpu), _) => format!("was running, on processor {cpu}"),
+                    (None, Some(call)) => format!("waits in {call}"),
+                    (None, None) => "waits, interrupted while it ran".into(),
+                };
+                let lock = match one.lock {
+                    Some((at, Some(owner))) => format!(" for the lock at {at:#x}, held by {} ({owner})", name(owner)),
+                    Some((at, None)) => format!(" on the word at {at:#x}"),
+                    None => String::new(),
+                };
+                println!("{:>6} {:<16} {what}{lock}", one.thread.pid, one.thread.name);
+                for at in one.stack.iter().filter(|_| stack) {
+                    let (name, into) = kernel.name_of(*at).unwrap_or(("?", 0));
+                    println!("{:>24} {name}+{into:#x}", "");
+                }
+            }
+            if let Some(ring) = stack::ring(&waiting) {
+                let names: Vec<String> = ring.iter().map(|w| format!("{} ({})", w.thread.name, w.thread.pid)).collect();
+                println!("deadlock: {} and back", names.join(" waits for "));
+            }
+        }
+        Command::Dmesg => {
+            for (at, line) in kernel.log()? {
+                println!("[{:>5}.{:06}] {line}", at / 1_000_000_000, at / 1000 % 1_000_000);
+            }
+        }
+        Command::Recover { pid, output } => {
+            let (file, path) = kernel.program(&one(pid)?)?;
+            let (bytes, missing) = kernel.contents(file)?;
+            std::fs::write(&output, &bytes)?;
+            println!("{path}: {} bytes to {}, {missing} of them not in memory and written as zeros", bytes.len(), output.display());
         }
         Command::Calls { pid } => {
             for thread in kernel.threads(&one(pid)?)? {

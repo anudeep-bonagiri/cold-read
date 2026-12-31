@@ -291,6 +291,31 @@ impl Kernel {
         Ok(format!("/{}", parts.join("/").trim_start_matches('/')))
     }
 
+    /// The program a process runs: its file, and its path, with a word when the file is no longer in its directory.
+    pub fn program(&self, task: &Task) -> Result<(u64, String)> {
+        let file = self.get(task.mm, "mm_struct", "exe_file")?;
+        ensure!(file != 0, "no program");
+        let path = self.path(file, self.root_of(task).ok())?;
+        let gone = self.get(self.get(file, "file", "f_path.dentry")?, "dentry", "d_hash.pprev")? == 0;
+        Ok((file, if gone { format!("{path} (deleted)") } else { path }))
+    }
+
+    /// The bytes of an open file that are in memory, and how many are not.
+    pub fn contents(&self, file: u64) -> Result<(Vec<u8>, u64)> {
+        let size = self.get(self.get(file, "file", "f_inode")?, "inode", "i_size")?;
+        ensure!(size <= 4 << 30, "a file of {size} bytes is more than this takes");
+        let (mut out, mut missing) = (Vec::with_capacity(size as usize), 0);
+        while (out.len() as u64) < size {
+            let mut page = [0; PAGE as usize];
+            let part = (size - out.len() as u64).min(PAGE);
+            if !self.cached(file, out.len() as u64, &mut page)? {
+                missing += part;
+            }
+            out.extend(&page[..part as usize]);
+        }
+        Ok((out, missing))
+    }
+
     fn name(&self, dentry: u64) -> Result<String> {
         self.text(self.get(dentry, "dentry", "d_name.name")?, 256)
     }

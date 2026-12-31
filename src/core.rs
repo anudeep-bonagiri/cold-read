@@ -17,6 +17,8 @@ pub struct Registers {
     /// arm64: x0 to x30, sp, pc, pstate. x86-64: r15 to ss as `struct user_regs_struct` has them.
     pub general: Vec<u64>,
     pub call: i64,
+    /// arm64: the first argument of the call, which its answer is written over in `general`.
+    pub first: u64,
     pub floating: Option<Vec<u8>>,
     pub thread_pointer: u64,
 }
@@ -53,6 +55,7 @@ impl Kernel {
                 Ok(Registers {
                     general: words[..34].to_vec(),
                     call: i64::from(self.get(at, "pt_regs", "syscallno")? as u32 as i32),
+                    first: self.get(at, "pt_regs", "orig_x0")?,
                     floating,
                     thread_pointer: self.get(thread.at, "task_struct", "thread.uw.tp_value")?,
                 })
@@ -67,7 +70,7 @@ impl Kernel {
                 }
                 // the state of the floating point unit is after the task itself, behind a pointer
                 let floating = self.floating(thread).ok();
-                Ok(Registers { general, call, floating, thread_pointer: base })
+                Ok(Registers { first: general[14], general, call, floating, thread_pointer: base })
             }
         }
     }
