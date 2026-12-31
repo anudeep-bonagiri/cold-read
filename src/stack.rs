@@ -100,33 +100,6 @@ impl Kernel {
         Some(["__arm64_sys_", "__x64_sys_", "__do_sys_"].iter().find_map(|p| name.strip_prefix(p)).unwrap_or(name).to_owned())
     }
 
-    pub fn why(&self, process: &Task) -> Result<Vec<Waiting>> {
-        let threads = self.threads(process)?;
-        let tables = if process.mm == 0 { None } else { Some(self.tables_of(process.mm)?) };
-        threads
-            .iter()
-            .map(|thread| {
-                let on = self.on_processor(thread)?;
-                let stack = if on.is_some() { Vec::new() } else { self.kernel_stack(thread)? };
-                // a thread of the kernel has made no call: what is where a program's registers would be is not one's
-                let registers = if process.mm == 0 { None } else { self.registers(thread).ok() };
-                let call = registers.as_ref().filter(|r| r.call >= 0 && on.is_none()).and_then(|r| self.call_name(r.call));
-                let mut waits = None;
-                if let (Some("futex"), Some(registers), Some(tables)) = (call.as_deref(), &registers, tables) {
-                    let (word, how) = match self.arch {
-                        Arch::Arm64 => (registers.first, registers.general[1]),
-                        Arch::X86_64 => (registers.general[14], registers.general[13]),
-                    };
-                    let mut lock = [0; 20];
-                    let owner = self.read_in(tables, word, &mut lock).ok().and_then(|()| owner_of(&lock, how));
-                    let owner = owner.and_then(|o| threads.iter().find(|t| t.inside == o && t.pid != thread.pid)).map(|t| t.pid);
-                    waits = Some((word, owner));
-                }
-                Ok(Waiting { thread: thread.clone(), processor: on, call, stack, lock: waits })
-            })
-            .collect()
-    }
-
     /// The processor a thread was on when the machine was frozen.
     pub fn on_processor(&self, thread: &Task) -> Result<Option<usize>> {
         Ok(self.current()?.iter().position(|at| *at == thread.at))
@@ -142,66 +115,5 @@ impl Kernel {
         };
         let count = self.u32(self.symbol("nr_cpu_ids")?).context("the number of processors")?.min(4096);
         (0..u64::from(count)).map(|cpu| Ok(self.u64(self.u64(offsets + cpu * 8)?.wrapping_add(own)).unwrap_or(0))).collect()
-    }
-}
-
-/// Who holds the lock that a thread sleeps on, where what it sleeps on is a mutex of glibc's (struct
-/// __pthread_mutex_s: lock, count, owner, users, kind). A word that is something else has other numbers around it, so
-/// all of them have to be what they are in a mutex that is held and waited for.
-fn owner_of(mutex: &[u8; 20], how: u64) -> Option<u32> {
-    const WAIT: u64 = 0;
-    const WAIT_BITSET: u64 = 9;
-    let word = |i: usize| u32::from_le_bytes([mutex[i], mutex[i + 1], mutex[i + 2], mutex[i + 3]]);
-    let (lock, count, owner, users, kind) = (word(0), word(4), word(8), word(12), word(16));
-    // normal, recursive, error-checking or adaptive, and whether it may be elided or is shared
-    let kinds = kind & !(0x100 | 0x200 | 0x80);
-    let counted = if kinds == 1 { count >= 1 } else { count == 0 };
-    let waits = [WAIT, WAIT_BITSET].contains(&(how & 0x7f));
-    (waits && lock == 2 && owner != 0 && (1..1 << 16).contains(&users) && kinds <= 3 && counted).then_some(owner)
-}
-
-pub struct Waiting {
-    pub thread: Task,
-    pub processor: Option<usize>,
-    pub call: Option<String>,
-    pub stack: Vec<u64>,
-    /// The futex it sleeps on, and the thread that holds the lock it is part of, where that is a glibc mutex.
-    pub lock: Option<(u64, Option<u32>)>,
-}
-
-/// Threads that wait for each other in a ring.
-pub fn ring(waiting: &[Waiting]) -> Option<Vec<&Waiting>> {
-    let next = |of: &Waiting| of.lock.and_then(|(_, owner)| waiting.iter().find(|w| Some(w.thread.pid) == owner));
-    waiting.iter().find_map(|first| {
-        let mut ring = vec![first];
-        while let Some(more) = next(ring[ring.len() - 1]) {
-            if more.thread.pid == first.thread.pid {
-                return Some(ring);
-            }
-            if ring.len() > waiting.len() {
-                return None;
-            }
-            ring.push(more);
-        }
-        None
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::owner_of;
-
-    fn words(all: [u32; 5]) -> [u8; 20] {
-        all.map(u32::to_le_bytes).concat().try_into().expect("20 bytes")
-    }
-
-    #[test]
-    fn only_a_mutex_has_an_owner() {
-        assert_eq!(owner_of(&words([2, 0, 74, 1, 0]), 128), Some(74));
-        assert_eq!(owner_of(&words([2, 3, 74, 1, 1]), 128), Some(74), "held three times over by one thread");
-        assert_eq!(owner_of(&words([0, 0, 74, 1, 0]), 128), None, "a word that is not a lock somebody waits for");
-        assert_eq!(owner_of(&words([2, 9, 74, 1, 0]), 128), None, "a counter where a mutex has none");
-        assert_eq!(owner_of(&words([2, 0, 74, 1, 0x7000]), 128), None, "no kind of mutex");
-        assert_eq!(owner_of(&words([2, 0, 74, 1, 0]), 128 | 1), None, "a call that wakes and does not wait");
     }
 }

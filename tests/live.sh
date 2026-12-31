@@ -6,12 +6,14 @@
 set -euo pipefail
 bin=$(realpath "$1"); here=$(cd "$(dirname "$0")" && pwd); shift
 if [ "${1:-}" != --one ]; then
-  # machines made from a point take a virtual Mac down with them (macOS 27, nested virtualization), so forks is for others
+  # forks is not for a virtual machine on a Mac: the interrupt controller macOS 27 gives a machine in a machine crashed
+  # under it (Hypervisor, EmulatedVgic::write_end_of_interrupt_register), and took everything with it
   parts=${*:-calls shop dead diff grown $([ "$(uname -m)" = x86_64 ] && echo forks)}; logs=$(mktemp -d)
-  for old in $(vx machine list --json | jq -r '.machines[] | select(.name | startswith("cold-read-")) | .id'); do vx machine stop "$old" >/dev/null 2>&1 || true; vx machine remove "$old" >/dev/null 2>&1 || true; done
+  clear() { for old in $(vx machine list --json | jq -r '.machines[] | select(.name | startswith("cold-read-")) | .id'); do (vx machine stop "$old" --force; vx machine remove "$old") >/dev/null 2>&1 & done; wait; }
+  clear
   [ -n "$(vx network list --json | jq -r '.networks[0].id // empty')" ] || vx network create --name lab --json >/dev/null
   gcc -O1 -g -static -o "$logs/shop" "$here/shop.c" -lpthread 2>/dev/null; gcc -O1 -g -static -o "$logs/ledger" "$here/ledger.c"; gcc -O1 -shared -fPIC -o "$logs/hide.so" "$here/hide.c" -ldl
-  for part in $parts; do (built=$logs "$0" "$bin" --one "$part" > "$logs/$part.log" 2>&1 || echo "FAIL  $part stopped early" >> "$logs/$part.log") & done; wait
+  for part in $parts; do (built=$logs "$0" "$bin" --one "$part" > "$logs/$part.log" 2>&1 || echo "FAIL  $part stopped early" >> "$logs/$part.log") & done; wait; clear
   for part in $parts; do cat "$logs/$part.log"; done
   echo "$(cat "$logs"/*.log | grep -c '^ok ') ok, $(cat "$logs"/*.log | grep -c '^FAIL') failed"; ! grep -q '^FAIL' "$logs"/*.log; exit
 fi

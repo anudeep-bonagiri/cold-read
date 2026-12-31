@@ -3,6 +3,7 @@ on: {workflow_dispatch: {}, push: {branches: [spike]}}
 jobs:
   # on any computer: no virtax and no root
   offline:
+    if: github.event_name == 'push'
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
@@ -11,6 +12,7 @@ jobs:
         env: {HOSTILE_CASES: 2000}
   # on a real cluster of one server, made for this and gone afterwards
   live:
+    if: github.event_name == 'push'
     runs-on: ubuntu-26.04
     timeout-minutes: 25
     strategy:

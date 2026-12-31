@@ -9,6 +9,7 @@ mod point;
 mod process;
 mod processor;
 mod stack;
+mod stuck;
 mod wire;
 
 use std::io::{BufWriter, Write};
@@ -74,10 +75,10 @@ enum Command {
     Maps { pid: u32 },
     /// A process's open files and sockets
     Files { pid: u32 },
-    /// What each thread of a process waits for, and who waits for whom
+    /// What each thread of a process waits for, and who waits for whom. Without a process: all that is stuck for good
     Why {
-        pid: u32,
-        /// And where it is in the kernel
+        pid: Option<u32>,
+        /// And where each thread is in the kernel
         #[arg(long)]
         stack: bool,
     },
@@ -217,12 +218,26 @@ fn show_changes(before: &Kernel, after: &Kernel, pid: u32, lines: usize) -> Resu
     Ok(())
 }
 
+/// What a thread was doing, in words.
+fn state_of(thread: &stuck::Thread) -> String {
+    match (thread.processor, &thread.call, &thread.wait) {
+        (Some(cpu), ..) => format!("was running, on processor {cpu}"),
+        // on its way back to its program, or stopped in the middle of it
+        _ if thread.task.state == 'R' => "is ready to run, and has no processor".into(),
+        (_, Some(call), Some(wait)) => format!("waits in {call} {}", wait.what),
+        (_, Some(call), None) => format!("waits in {call}"),
+        _ => "waits, and made no call".into(),
+    }
+}
+
 /// Reads all that the commands read of a point, for a small copy to have it.
 fn touch(kernel: &Kernel) -> Result<()> {
     kernel.log()?;
     kernel.check()?;
+    let every = kernel.everybody()?;
     for process in kernel.processes()? {
-        let _ = (kernel.command(&process), kernel.files(&process), kernel.threads(&process), kernel.why(&process));
+        let _ = kernel.threads_of(&every, process.pid);
+        let _ = (kernel.command(&process), kernel.files(&process), kernel.threads(&process), kernel.threads(&process).map(|all| all.iter().map(|t| kernel.kernel_stack(t).is_ok()).collect::<Vec<_>>()));
         let areas = kernel.areas(&process)?;
         if process.mm != 0 && process.parent != 0 && process.uid == 0 && areas.iter().map(|a| a.end - a.start).sum::<u64>() < 256 << 20 {
             let _ = kernel.write_core(&process, &mut std::io::empty());
@@ -297,31 +312,30 @@ fn main() -> Result<()> {
             }
         }
         Command::Why { pid, stack } => {
-            let process = one(pid)?;
-            let waiting = kernel.why(&process)?;
-            let name = |pid: u32| waiting.iter().find(|w| w.thread.pid == pid).map_or(String::new(), |w| w.thread.name.clone());
-            for one in &waiting {
-                let what = match (&one.processor, &one.call) {
-                    (Some(cpu), _) => format!("was running, on processor {cpu}"),
-                    // on its way back to its program, or stopped in the middle of it
-                    (None, _) if one.thread.state == 'R' => "is ready to run, and has no processor".into(),
-                    (None, Some(call)) => format!("waits in {call}"),
-                    (None, None) => "waits, interrupted while it ran".into(),
-                };
-                let lock = match one.lock {
-                    Some((at, Some(owner))) => format!(" for the lock at {at:#x}, held by {} ({owner})", name(owner)),
-                    Some((at, None)) => format!(" on the word at {at:#x}"),
-                    None => String::new(),
-                };
-                println!("{:>6} {:<16} {what}{lock}", one.thread.pid, one.thread.name);
-                for at in one.stack.iter().filter(|_| stack) {
-                    let (name, into) = kernel.name_of(*at).unwrap_or(("?", 0));
+            let every = kernel.everybody()?;
+            let pids = match pid {
+                Some(pid) => vec![one(pid)?.pid],
+                None => kernel.processes()?.iter().map(|t| t.pid).collect(),
+            };
+            let all = kernel.processes()?.iter().map(|t| Ok((t.pid, kernel.threads_of(&every, t.pid)?))).collect::<Result<std::collections::HashMap<_, _>>>()?;
+            for thread in pids.iter().filter(|_| pid.is_some()).flat_map(|pid| &all[pid]) {
+                let task = &thread.task;
+                println!("{:>6} {:<16} {}", task.pid, task.name, state_of(thread));
+                let calls = if stack && thread.processor.is_none() { kernel.kernel_stack(task)? } else { Vec::new() };
+                for at in calls {
+                    let (name, into) = kernel.name_of(at).unwrap_or(("?", 0));
                     println!("{:>24} {name}+{into:#x}", "");
                 }
             }
-            if let Some(ring) = stack::ring(&waiting) {
-                let names: Vec<String> = ring.iter().map(|w| format!("{} ({})", w.thread.name, w.thread.pid)).collect();
-                println!("deadlock: {} and back", names.join(" waits for "));
+            let mut found = kernel.stuck(&all);
+            found.retain(|chain| chain.iter().any(|t| pids.contains(&t.task.tgid)));
+            for chain in &found {
+                let ring = matches!(chain[chain.len() - 1].wait.as_ref().map(|w| &w.on), Some(stuck::For::Thread(_) | stuck::For::Process(_)));
+                let steps: Vec<String> = chain.iter().map(|t| format!("{} ({}) waits {}", t.task.name, t.task.pid, t.wait.as_ref().map_or("", |w| &w.what))).collect();
+                println!("stuck for good: {}{}", steps.join("; "), if ring && chain.len() > 1 { ". Each waits for the next, and the last for the first" } else { "" });
+            }
+            if pid.is_none() && found.is_empty() {
+                println!("nothing waits for something that can never come, as far as can be seen from the kernel and glibc's locks");
             }
         }
         Command::Check => {

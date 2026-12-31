@@ -266,7 +266,7 @@ impl Kernel {
 
     // ---- files ----
 
-    fn root_of(&self, task: &Task) -> Result<(u64, u64)> {
+    pub fn root_of(&self, task: &Task) -> Result<(u64, u64)> {
         let fs = self.get(task.at, "task_struct", "fs")?;
         Ok((self.get(fs, "fs_struct", "root.dentry")?, self.get(fs, "fs_struct", "root.mnt")?))
     }
@@ -351,7 +351,8 @@ impl Kernel {
         self.text(self.get(dentry, "dentry", "d_name.name")?, 256)
     }
 
-    pub fn files(&self, task: &Task) -> Result<Vec<Open>> {
+    /// The open files of a process: the number of each, and the kernel's `struct file` of it.
+    pub fn descriptors(&self, task: &Task) -> Result<Vec<(u32, u64)>> {
         let files = self.get(task.at, "task_struct", "files")?;
         if files == 0 {
             return Ok(Vec::new());
@@ -359,15 +360,20 @@ impl Kernel {
         let table = self.get(files, "files_struct", "fdt")?;
         let (most, list) = (self.get(table, "fdtable", "max_fds")?, self.get(table, "fdtable", "fd")?);
         ensure!(most <= 1 << 20, "{most} open files cannot be right");
-        let root = self.root_of(task).ok();
         let mut out = Vec::new();
         for number in 0..most {
             let file = self.u64(list + number * 8)?;
             if file != 0 {
-                out.push(Open { number: number as u32, what: self.open_file(file, root).unwrap_or_else(|e| format!("? ({e:#})")) });
+                out.push((number as u32, file));
             }
         }
         Ok(out)
+    }
+
+    pub fn files(&self, task: &Task) -> Result<Vec<Open>> {
+        let root = self.root_of(task).ok();
+        let what = |file| self.open_file(file, root).unwrap_or_else(|e| format!("? ({e:#})"));
+        Ok(self.descriptors(task)?.into_iter().map(|(number, file)| Open { number, what: what(file) }).collect())
     }
 
     fn open_file(&self, file: u64, root: Option<(u64, u64)>) -> Result<String> {
