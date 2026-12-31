@@ -1,4 +1,4 @@
 #!/bin/bash
-python -m http.server 8000 & sleep 2
+python -m http.server 8000 & until (exec 3<>/dev/tcp/127.0.0.1/8000) 2>/dev/null; do sleep .5; done
 exec 3<>/dev/tcp/127.0.0.1/8000; sleep 1
 exec 4<>/dev/tcp/127.0.0.1/8000; printf 'GET / HTTP/1.0\r\n\r\n' >&4; cat <&4; echo "no hang"
