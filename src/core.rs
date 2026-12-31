@@ -35,9 +35,14 @@ impl Kernel {
     pub fn registers(&self, thread: &Task) -> Result<Registers> {
         let stack = self.get(thread.at, "task_struct", "stack")?;
         let size = self.types.size("pt_regs")?;
-        let at = stack + STACK - size;
+        let mut at = stack + STACK - size;
         let mut raw = vec![0; size as usize];
         self.read(at, &mut raw).context("the thread's kernel stack is not mapped")?;
+        // an x86-64 kernel built for FRED leaves 16 bytes above them; a program's code segment tells the two apart
+        if self.arch == Arch::X86_64 && raw[136..144] != 0x33u64.to_le_bytes() {
+            at -= 16;
+            self.read(at, &mut raw)?;
+        }
         let words: Vec<u64> = raw.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default())).collect();
         match self.arch {
             Arch::Arm64 => {
@@ -188,6 +193,7 @@ impl Kernel {
     fn about(&self, process: &Task) -> Result<Vec<u8>> {
         let mut raw = vec![0; 136];
         raw[1] = process.state as u8;
+        raw[2] = u8::from(process.state == 'Z');
         raw[16..20].copy_from_slice(&process.uid.to_le_bytes());
         raw[24..28].copy_from_slice(&process.pid.to_le_bytes());
         raw[28..32].copy_from_slice(&process.parent.to_le_bytes());

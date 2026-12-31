@@ -1,20 +1,19 @@
-name: spike
+name: live
 on: {workflow_dispatch: {}, push: {branches: [spike]}}
 jobs:
-  look:
+  live:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - run: |
-          uname -rm; ls -la /dev/kvm; nproc; free -g | sed -n 2p; df -h / | tail -1
-          sudo chmod 666 /dev/kvm
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift; df -h / | tail -1
-      - run: scripts/cluster.sh
-      - name: a machine, a point, and what they leave on the worker
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift; sudo chmod 666 /dev/kvm
+      - name: the guest kernel's types
         run: |
-          . ~/virtax-one/env
-          vx machine create --help | head -70; vx point --help | head -40
-          ls -la /dev/virtax* || true; sudo find /var/lib/virtax -maxdepth 3 | head -60; sudo ls -la /etc/virtax || true
-          systemctl list-units 'virtax*' --no-pager || true
-          vx network list; vx image --help | head -30
+          (sudo apt-get update -qq; sudo apt-get install -y -qq gcc make flex bison bc libssl-dev libelf-dev dwarves xz-utils gdb jq) > /dev/null
+          git clone -q --depth 1 https://github.com/boxd-sh/virtax.git ~/virtax-src
+          [ -f profiles/6.18.66-x86-64.btf ] || profiles/make.sh ~/virtax-src ~/kernel
+      - uses: actions/upload-artifact@v4
+        with: {name: types, path: profiles/*.btf}
+      - run: cargo build --release
+      - run: scripts/cluster.sh
+      - run: . ~/virtax-one/env; tests/live.sh target/release/cold-read

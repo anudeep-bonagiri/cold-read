@@ -29,6 +29,9 @@
 #include <net/af_unix.h>
 #include <asm/processor.h>
 #include <asm/ptrace.h>
+#ifdef CONFIG_X86
+#include <asm/fpu/types.h>
+#endif
 #include "../fs/mount.h"
 #include "futex/futex.h"
 
@@ -41,5 +44,8 @@ struct cold_read_types {
 	struct page *page; struct folio *folio; struct socket *socket; struct socket_alloc *socket_alloc; struct sock *sock; struct inet_sock *inet;
 	struct ipv6_pinfo *inet6; struct unix_sock *unix_sock; struct unix_address *unix_address; struct pipe_inode_info *pipe; struct pt_regs *regs; struct thread_struct *thread;
 	struct thread_info *info; struct module *module; struct futex_q *futex_q; struct futex_hash_bucket *futex_bucket; struct list_head *list;
+#ifdef CONFIG_X86
+	struct fpu *fpu; struct fpstate *fpstate; struct fxregs_state *fxregs; struct pcpu_hot *hot;
+#endif
 };
 struct cold_read_types cold_read_types;

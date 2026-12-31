@@ -13,7 +13,10 @@ use btf::Btf;
 use kernel::{Arch, Kernel};
 use memory::Memory;
 
-const TYPES: &[(&str, Arch, &[u8])] = &[("6.18.66", Arch::Arm64, include_bytes!("../profiles/6.18.66-arm64.btf"))];
+const TYPES: &[(&str, Arch, &[u8])] = &[
+    ("6.18.66", Arch::Arm64, include_bytes!("../profiles/6.18.66-arm64.btf")),
+    ("6.18.66", Arch::X86_64, include_bytes!("../profiles/6.18.66-x86-64.btf")),
+];
 const HELD: &str = "/var/lib/virtax/worker/held.json";
 
 /// Reads a virtax point from the outside. No machine is started and nothing is written to the point.
@@ -52,6 +55,8 @@ enum Command {
     Maps { pid: u32 },
     /// A process's open files and sockets
     Files { pid: u32 },
+    /// The call into the kernel each of a process's threads is in
+    Calls { pid: u32 },
     /// Writes a core file of a process, for gdb and any other tool that reads one
     Core {
         pid: u32,
@@ -118,6 +123,12 @@ fn main() -> Result<()> {
         Command::Files { pid } => {
             for open in kernel.files(&one(pid)?)? {
                 println!("{:>4}  {}", open.number, open.what);
+            }
+        }
+        Command::Calls { pid } => {
+            for thread in kernel.threads(&one(pid)?)? {
+                let registers = kernel.registers(&thread)?;
+                println!("{:>6} {:>4} {}", thread.pid, registers.call, thread.name);
             }
         }
         Command::Core { pid, output } => {
