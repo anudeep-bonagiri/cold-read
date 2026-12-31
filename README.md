@@ -2,7 +2,7 @@
 
 Cold Read opens a virtax point without starting it, and says what was going on in the machine: what is stuck and on whom, who wrote what since the last point, and what a dead kernel said last.
 
-Nothing is installed in the machine, none of its code runs, and the point is only read.
+Nothing is installed in the machine, none of its code runs, and the point is only read. [Watch it: 1 minute 50](https://youtu.be/ahMeoToz0ig).
 
 ```
 $ cold-read --point pnt_9c0e... why
@@ -44,7 +44,7 @@ Thirteen public bugs of released software, each in the image Docker Hub or the d
 | Software | What went wrong, by its report | What Cold Read says | |
 |---|---|---|---|
 | memcached 1.5.19 | [the 21st watcher is turned away and a lock is left locked](https://github.com/memcached/memcached/commit/d711d1379a) | `memcached (81) waits for the lock at 0x5601..., which it holds itself. 4 more threads wait behind` | named |
-| MariaDB 10.6.11 | [the audit plugin takes a lock its own thread holds](https://jira.mariadb.org/browse/MDEV-25248), still open | `mariadbd (231) waits for the lock at 0x564a..., which it holds itself` | named in one of two tries; in the other the server crashed first |
+| MariaDB 10.6.11 | [the audit plugin takes a lock its own thread holds](https://jira.mariadb.org/browse/MDEV-25248), still open | `mariadbd (231) waits for the lock at 0x564a..., which it holds itself` | named in two of three tries; in the other the server crashed first |
 | OpenSSH 7.2p2 | [a connection kept for later keeps the output of the first command open](https://lists.mindrot.org/pipermail/openssh-bugs/2012-March/011164.html) | `waits in read to read from pipe:[4612], which is empty, which only ssh (3153) can write to` | named |
 | CPython 3.10.5 | [a worker of a process pool dies, and nobody reads what it is sent](https://github.com/python/cpython/issues/94777) | `python3 (82) waits to write to pipe:[160], which is full, which only it can read from itself` | named |
 | CPython 3.10.5 | [closing an sqlite3 connection takes a lock with the interpreter's own lock held](https://github.com/python/cpython/issues/86864) | `waits in futex for the lock at 0x5603..., held by python3 (79)` | half: the lock of SQLite, not the interpreter's |
@@ -56,6 +56,8 @@ Thirteen public bugs of released software, each in the image Docker Hub or the d
 | CPython 3.13.6 | [a TLS socket that is being read cannot be written to](https://github.com/python/cpython/issues/137583) | the thread that reads, and that nobody else can write to it | missed: its lock does not say who holds it |
 | glibc 2.31 | [a fork handler that registers another](https://sourceware.org/bugzilla/show_bug.cgi?id=24595) | the thread and the word it waits on | missed: the same |
 | CPython 3.11.4 | [many tasks for a process pool fill a pipe](https://github.com/python/cpython/issues/105829) | | did not happen here |
+
+For the first two, gdb was asked afterwards what is at the address Cold Read gave. It is `logger_stack_lock` in memcached and `LOCK_global_system_variables` in MariaDB: the locks their reports name.
 
 An answer took 0.1 to 0.4 seconds. Nine of the thirteen images have no `ps`, and none has `strace` or `gdb`. The two marked "missed at first" were named after `why` learned what a fork leaves behind, which it learned from them. Some of the scripts did not cause their bug at first and were corrected; the words that count were not changed. A fourteenth, a frozen file system, was dropped: it needs a detector of hung tasks that virtax's kernel is built without.
 
