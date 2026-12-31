@@ -1,0 +1,8 @@
+title='LightGBM 4.6.0 with libgomp: a forked child waits for threads its parent has'
+report='https://lightgbm.readthedocs.io/en/v4.6.0/FAQ.html'
+image='python:3.11-bookworm'
+memory='2G'
+settle='90'
+ask='python3'
+words='which it was forked from while that thread held it|for threads of its parent'
+expect='no: libgomp waits on a word of its own that says nothing of who'

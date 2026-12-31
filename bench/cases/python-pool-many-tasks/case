@@ -1,0 +1,8 @@
+title='CPython 3.11.4: many tasks for a process pool fill the pipe that is to wake its manager'
+report='https://github.com/python/cpython/issues/105829'
+image='python:3.11.4-slim'
+memory='512M'
+settle='15'
+ask='python3'
+words='waits (in write )?to write to pipe:\[[0-9]+\], which is full, which only it can read from itself'
+expect='yes'

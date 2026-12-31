@@ -1,0 +1,8 @@
+title='CPython 3.6.15: a fork while another thread is logging'
+report='https://github.com/python/cpython/issues/50970'
+image='python:3.6.15-slim'
+memory='512M'
+settle='15'
+ask='python3'
+words='which it was forked from while that thread held it'
+expect='no: Python 3.6 makes its locks of semaphores, which have no holder'

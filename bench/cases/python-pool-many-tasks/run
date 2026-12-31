@@ -1,0 +1,10 @@
+#!/bin/sh
+cat > /tmp/bug.py <<'P'
+import multiprocessing as mp
+from concurrent.futures import ProcessPoolExecutor
+def f(x): return x
+if __name__=="__main__":
+    with ProcessPoolExecutor(4,mp_context=mp.get_context("spawn")) as p:
+        r=[p.submit(f,i) for i in range(500000)]
+P
+exec python3 /tmp/bug.py

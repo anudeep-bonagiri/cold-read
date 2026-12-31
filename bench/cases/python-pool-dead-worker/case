@@ -1,0 +1,8 @@
+title='CPython 3.10.5: a worker of a process pool dies, and nobody reads what it is sent'
+report='https://github.com/python/cpython/issues/94777'
+image='python:3.10.5-slim'
+memory='512M'
+settle='15'
+ask='python3'
+words='waits (in write )?to write to pipe:\[[0-9]+\], which is full, which only it can read from itself'
+expect='yes'

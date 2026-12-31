@@ -1,0 +1,8 @@
+title='CPython 3.13.6: a TLS socket that is being read cannot be written to'
+report='https://github.com/python/cpython/issues/137583'
+image='python:3.13.6-slim'
+memory='512M'
+settle='15'
+ask='python3'
+words='waits in futex for the lock at 0x[0-9a-f]+, held by'
+expect='no: CPython'\''s PyMutex does not say who holds it'

@@ -1,0 +1,8 @@
+title='OpenSSH 7.2p2: a connection kept for later keeps the output of the first command open'
+report='https://lists.mindrot.org/pipermail/openssh-bugs/2012-March/011164.html'
+image='ubuntu:16.04'
+memory='512M'
+settle='60'
+ask='bash'
+words='to read from pipe:\[[0-9]+\], which is empty, which only ssh \([0-9]+\) can write to'
+expect='yes'

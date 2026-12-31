@@ -1,0 +1,6 @@
+#!/bin/bash
+export MARIADB_ALLOW_EMPTY_ROOT_PASSWORD=1; docker-entrypoint.sh mariadbd >/tmp/db.log 2>&1 &
+until mariadb -uroot -h127.0.0.1 -e 'select 1' >/dev/null 2>&1; do sleep .5; done
+(while :;do echo "INSTALL SONAME 'server_audit'; UNINSTALL SONAME 'server_audit';";done|mariadb -uroot -h127.0.0.1 -f >/dev/null 2>&1)&
+(while :;do echo "SET GLOBAL server_audit_logging=ON; SET GLOBAL server_audit_logging=OFF;";done|mariadb -uroot -h127.0.0.1 -f >/dev/null 2>&1)&
+wait

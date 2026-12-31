@@ -1,0 +1,9 @@
+#!/bin/sh
+cat > /tmp/bug.c <<'P'
+#include <pthread.h>
+#include <unistd.h>
+static void n(void){} static void prep(void){pthread_atfork(n,0,0);}
+static void*idle(void*a){pause();return 0;}
+int main(){pthread_t t;pthread_create(&t,0,idle,0);pthread_atfork(prep,0,0);fork();}
+P
+gcc -o /tmp/bug /tmp/bug.c -pthread; exec /tmp/bug

@@ -1,0 +1,4 @@
+#!/bin/bash
+(apt-get update; apt-get install -y openssh-server openssh-client sshfs) >/dev/null 2>&1
+mkdir -p /run/sshd ~/.ssh /tmp/q; ssh-keygen -qN '' -f ~/.ssh/id_rsa; cp ~/.ssh/id_rsa.pub ~/.ssh/authorized_keys; /usr/sbin/sshd
+sshfs -o StrictHostKeyChecking=no localhost:/tmp /tmp/q && ls /tmp/q/q; echo "no hang"

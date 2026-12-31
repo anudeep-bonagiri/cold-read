@@ -1,0 +1,13 @@
+#!/bin/sh
+cat > /tmp/bug.py <<'P'
+import sqlite3, threading, time
+U="file:db?mode=memory&cache=shared"
+a=sqlite3.connect(U,uri=True,check_same_thread=False)
+a.execute("create table t(x)"); a.execute("insert into t values(1)"); a.commit()
+b=sqlite3.connect(U,uri=True); inside=threading.Event()
+def slow(x): inside.set(); time.sleep(2); return x
+a.create_function("slow",1,slow)
+threading.Thread(target=lambda:a.execute("select slow(x) from t").fetchall()).start()
+inside.wait(); b.close(); print("no deadlock")
+P
+exec python3 /tmp/bug.py

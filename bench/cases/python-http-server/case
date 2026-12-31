@@ -1,0 +1,8 @@
+title='CPython 3.6.15: one idle connection stops its web server for everybody'
+report='https://github.com/python/cpython/issues/75820'
+image='python:3.6.15-slim'
+memory='512M'
+settle='15'
+ask='python'
+words='to read from a connection, where nothing came, which only bash \([0-9]+\) can write to'
+expect='yes'

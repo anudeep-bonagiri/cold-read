@@ -1,0 +1,5 @@
+#!/bin/bash
+(apt-get update; apt-get install -y openssh-server openssh-client) >/dev/null 2>&1
+mkdir -p /var/run/sshd ~/.ssh; ssh-keygen -qN '' -f ~/.ssh/id_rsa; cp ~/.ssh/id_rsa.pub ~/.ssh/authorized_keys; /usr/sbin/sshd
+out=$(ssh -oStrictHostKeyChecking=no -oControlMaster=auto -oControlPath=/tmp/cm -oControlPersist=yes localhost true 2>&1)
+echo "no hang: $out"

@@ -1,0 +1,11 @@
+#!/bin/sh
+pip install -q lightgbm==4.6.0 >/dev/null 2>&1
+cat > /tmp/bug.py <<'P'
+import os, numpy as np, lightgbm as lgb
+X=np.random.rand(5000,10); y=(X[:,0]>.5).astype(int)
+go=lambda: lgb.train({"objective":"binary","num_threads":4,"verbose":-1},lgb.Dataset(X,y),5)
+go()
+if os.fork()==0: go(); os._exit(0)
+os.wait(); print("no hang")
+P
+exec python3 /tmp/bug.py

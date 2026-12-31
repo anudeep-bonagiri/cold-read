@@ -1,0 +1,13 @@
+#!/bin/sh
+cat > /tmp/bug.py <<'P'
+import logging, os, threading, time
+class Slow:
+    def write(self,s): time.sleep(1)
+    def flush(self): pass
+logging.basicConfig(stream=Slow())
+threading.Thread(target=lambda:[logging.error("x") for _ in range(9)],daemon=True).start()
+time.sleep(.5)
+if os.fork()==0: logging.error("child"); os._exit(0)
+os.wait(); print("no hang")
+P
+exec python3 /tmp/bug.py

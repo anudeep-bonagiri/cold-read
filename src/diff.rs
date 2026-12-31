@@ -116,9 +116,6 @@ impl Kernel {
         // include/linux/page-flags.h, enum pagetype: from 6.11 on
         let (slab, table, large) = (kinds("PAGE_SLAB_MAPCOUNT_VALUE", 0xf5), 0xf2, 0xf8);
         let owner = |page: u64, names: &mut Names, files: &mut HashMap<u64, usize>, caches: &mut HashMap<u64, usize>| -> Result<usize> {
-            if image.as_ref().is_some_and(|image| image.contains(&page)) {
-                return Ok(names.number(KERNEL, "its own code and data"));
-            }
             let own = array.wrapping_add(page / PAGE * size);
             let head = self.get(own, "page", "compound_head")?;
             let head = if head & 1 == 1 { head - 1 } else { own };
@@ -151,6 +148,10 @@ impl Kernel {
                 return Ok(of.get(&page).copied().unwrap_or_else(|| names.number("nobody", "memory of a program that is gone, or shared")));
             }
             if mapping == 0 {
+                // asked for last: once it has started, the kernel gives parts of its image away as any other memory
+                if image.as_ref().is_some_and(|image| image.contains(&page)) {
+                    return Ok(names.number(KERNEL, "its own code and data"));
+                }
                 return Ok(of.get(&page).copied().unwrap_or_else(|| names.number(KERNEL, "other memory")));
             }
             if let Some(known) = files.get(&mapping) {

@@ -1,0 +1,8 @@
+title='CPython 3.10.5: closing an sqlite3 connection takes a lock with the interpreter'\''s own lock held'
+report='https://github.com/python/cpython/issues/86864'
+image='python:3.10.5-slim'
+memory='512M'
+settle='15'
+ask='python3'
+words='waits in futex for the lock at 0x[0-9a-f]+, held by python3 \([0-9]+\)'
+expect='yes, one half of it: the interpreter'\''s lock is not a mutex'

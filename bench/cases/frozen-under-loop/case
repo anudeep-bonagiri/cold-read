@@ -1,0 +1,8 @@
+title='Linux: a file system frozen under a loop device that writes to it'
+report='https://gitlab.com/qemu-project/qemu/-/issues/520'
+image='debian:13-slim'
+memory='512M'
+settle='60'
+ask=''
+words='hung_task: blocked tasks'
+expect='yes, from the log of a kernel that is dead'

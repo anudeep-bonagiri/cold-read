@@ -1,0 +1,8 @@
+title='memcached 1.5.19: the 21st watcher is turned away with a lock still held'
+report='https://github.com/memcached/memcached/commit/d711d1379a'
+image='memcached:1.5.19'
+memory='512M'
+settle='15'
+ask='memcached'
+words='memcached \([0-9]+\) waits for the lock at 0x[0-9a-f]+, which it holds itself'
+expect='yes'
