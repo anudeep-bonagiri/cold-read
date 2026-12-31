@@ -59,5 +59,16 @@ has "gdb: pay waits at its line" "in pay .*shop.c:[0-9]+" gdb.txt; has "gdb: aud
 has "gdb: spin was counting, from its processor's registers" "^#0 .*count_forever.*shop.c:[0-9]+" gdb.txt
 if [ "$(grep -c '^Thread' gdb.txt)" = 4 ]; then ok "gdb: four threads"; else bad "gdb: $(grep -c '^Thread' gdb.txt) threads"; fi
 echo "machine=$m point=$p pid=$shop work=$work" > ~/virtax-one/test
+
+echo "--- a machine whose kernel is dead"
+boot=$(image docker.io/library/debian:13-slim)
+m=$(vx machine create "$boot" --name cold-read-3 --cpus 2 --memory 512M --net "eth0=$net" --wait --json -- sleep infinity 2>/dev/null | jq -r .id)
+# a guest of virtax starts again at once after a panic, and what happened is gone; told not to, it stays to be read
+timeout 8 vx machine exec "$m" -- sh -c 'echo 0 > /proc/sys/kernel/panic; echo c > /proc/sysrq-trigger' >/dev/null 2>&1 || true
+timeout 20 vx machine exec "$m" -- true > exec.txt 2>&1 || true; has "no command runs in it any more" "does not answer" exec.txt
+has "and virtax still says that it runs" "Phase: running" <(vx machine get "$m")
+p=$(freeze "$m"); read_it dmesg > dmesg.txt
+has "its log has the panic" "Kernel panic - not syncing: sysrq triggered crash" dmesg.txt; has "and who caused it" "Comm: sh" dmesg.txt
+read_it ps > ps.txt; has "its processes are still listed" "sleep infinity" ps.txt
 for old in $(vx machine list --json | jq -r '.machines[] | select(.name | startswith("cold-read-")) | .id'); do vx machine stop "$old" >/dev/null 2>&1 || true; vx machine remove "$old" >/dev/null 2>&1 || true; done
 echo "$fails failed"; exit "$fails"
